@@ -36,9 +36,19 @@
 
 ```bash
 source env.sh          # ⚠️ 非登录 shell 看不到 ~/.cargo/bin，不 source 就撞 cargo: command not found
-make check             # ⭐ 开工自检：编译 + 测试 + 分层体检
+make check             # ⭐ 开工自检：编译 + 测试 + 分层体检（⛔ 不联网、不花钱）
 make run               # 跑大脑（脱机演示，含正负两个方向）
 ```
+
+⚠️ **真打模型**（会花钱 / 用额度，所以**不在 `make check` 里**）：
+
+```bash
+export DASHSCOPE_API_KEY='…'      # ⛔ 只放环境变量，别写进任何进库的文件
+make live                          # 端点+模型都能用环境变量盖：LLM_BASE_URL=… LLM_MODEL=… make live
+```
+
+⚠️ 两种错**形状不一样**：`401` = **key 不对** · `403 AccessDenied.Unpurchased` = **key 对但没额度**
+（没充值 / 没领免费额度 / 没实名认证 —— 见 [cmemory/02](cmemory/02-密钥与安全.md)）。
 
 ## 目录
 

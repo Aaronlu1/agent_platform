@@ -35,6 +35,21 @@ pub const BASE_URL_CN_BEIJING: &str = "https://dashscope.aliyuncs.com/compatible
 pub const BASE_URL_SINGAPORE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
 pub const BASE_URL_US_EAST: &str = "https://dashscope-us.aliyuncs.com/compatible-mode/v1";
 
+/// **千问AI平台**（`platform.qianwenai.com`）的 OpenAI 兼容端点。
+///
+/// ⚠️ 它和**阿里云百炼**（`bailian.console.aliyun.com`）**不是一个控制台** ——
+///    🧪 2026-12-05 实测：`sk-ws-` 开头的 key 是**千问AI平台**发的。
+///    两个端点用同一把 key 都能过鉴权（都架在阿里云上），但
+///    **充值 / 实名认证 / 免费额度要去 key 的娘家那个控制台办**。
+///    ⇒ 别拿 A 平台的 key 去 B 平台充值，充了也用不上。
+pub const BASE_URL_QIANWEN_PLATFORM: &str = "https://maas.qianwenaiapi.com/compatible-mode/v1";
+
+/// 默认模型。
+///
+/// ⚠️ 只是个**能被环境变量盖掉的**默认值 —— 各平台的模型目录不一样
+/// （🧪 千问AI平台的目录里有 `qwen3.8-flash` / `qwen3.8-max` 这些名字）。
+pub const DEFAULT_MODEL: &str = "qwen-plus";
+
 /// 客户端配置。
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -196,6 +211,14 @@ fn conf_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// 读一个环境变量。⚠️ **空串不算"设了"** —— 否则 `export LLM_MODEL=` 会把模型名清空。
+fn env_or_none(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+        _ => None,
+    }
+}
+
 // ─────────────────────────── 客户端 ───────────────────────────
 
 /// 真客户端。⭐ `Debug` 是手写的 —— **不许把 key 打出来**。
@@ -221,8 +244,26 @@ impl<T: Transport> LlmHttp<T> {
     }
 
     /// ⭐ **生产入口**：密钥从**环境变量**读 —— ⛔ 不进代码、不进仓库、不进日志。
+    ///
+    /// ⭐ **三样都能被环境变量盖掉**（换平台 / 换模型**不用改代码重编**）：
+    ///
+    /// | 变量 | 盖掉什么 | 什么时候要改 |
+    /// |---|---|---|
+    /// | `LLM_BASE_URL` | 端点（默认百炼北京） | ⚠️ key 是**千问AI平台**发的时（见 [`BASE_URL_QIANWEN_PLATFORM`]） |
+    /// | `LLM_MODEL` | 模型（默认 [`DEFAULT_MODEL`]） | 换模型试效果时 |
+    /// | `LLM_KEY_ENV` | 从**哪个变量名**读密钥 | 想用别的变量名时 |
     pub fn from_env(transport: T) -> Result<Self, String> {
-        let cfg = Config::dashscope("qwen-plus");
+        let mut cfg = Config::dashscope(DEFAULT_MODEL);
+        if let Some(v) = env_or_none("LLM_BASE_URL") {
+            cfg.base_url = v;
+        }
+        if let Some(v) = env_or_none("LLM_MODEL") {
+            cfg.model = v;
+        }
+        if let Some(v) = env_or_none("LLM_KEY_ENV") {
+            cfg.key_env = v;
+        }
+
         let key = std::env::var(&cfg.key_env)
             .map_err(|_| format!("环境变量 {} 没设（⛔ 密钥不许写进代码）", cfg.key_env))?;
         if key.trim().is_empty() {
@@ -262,12 +303,42 @@ impl<T: Transport> Llm for LlmHttp<T> {
 
         let mut out = StreamAccum::default();
         let url = self.cfg.endpoint();
-        let mut on_line = |line: &str| out.push_line(line);
 
-        self.transport.post_sse(&url, &headers, &body, &mut on_line)?;
-        out.finish()
+        // ⚠️ 非 `data:` 的行**一般是出错时的响应体** —— 攒着，
+        //    出错时要把它**带上**。⛔ 只报个 "403" 等于把最有用的信息丢了。
+        let mut raw = String::new();
+        let posted = {
+            let mut on_line = |line: &str| {
+                if line.trim_start().starts_with("data:") {
+                    out.push_line(line);
+                } else {
+                    let t = line.trim();
+                    // ⛔ 封顶：出错的响应体可能很长（或者干脆是别的什么东西）
+                    if !t.is_empty() && raw.len() < RAW_MAX {
+                        raw.push_str(t);
+                        raw.push('\n');
+                    }
+                }
+            };
+            self.transport.post_sse(&url, &headers, &body, &mut on_line)
+        };
+
+        match posted {
+            Ok(()) => out.finish(),
+            Err(why) => {
+                let said = raw.trim();
+                if said.is_empty() {
+                    Err(why)
+                } else {
+                    Err(format!("{why}\n服务端说：{said}"))
+                }
+            }
+        }
     }
 }
+
+/// 出错时最多带多少字节的响应体（够看清楚了，⛔ 别把内存撑爆）。
+const RAW_MAX: usize = 600;
 
 // ─────────────────────────── SSE 解析 ───────────────────────────
 
@@ -574,6 +645,25 @@ mod tests {
         assert_eq!(out.calls[0].name, "robot_stop");
         assert_eq!(out.calls[1].name, "robot_gesture");
         assert_eq!(out.calls[1].text("name"), Some("wave"));
+    }
+
+    #[test]
+    fn 出错时要把服务端说的话带上() {
+        // ⭐ 这条是"日志准则"的判据：**报错只许说知道的事实** ——
+        //    而我们知道的不止 "403"，服务端还说了为什么。
+        let mut r = Replay::of(&[
+            r#"{"error":{"message":"Access to model denied.","code":"AccessDenied.Unpurchased"}}"#,
+        ]);
+        r.fail = Some("curl 退出码 22：The requested URL returned error: 403".to_string());
+        let mut c = LlmHttp::new(Config::dashscope("qwen-plus"), r, "sk-假的");
+
+        let err = c.chat(&[Msg::user("你好")], &[]).unwrap_err();
+
+        assert!(err.contains("403"), "要带上 curl 说的原因：{err}");
+        assert!(
+            err.contains("AccessDenied.Unpurchased"),
+            "⛔ 服务端说的话被丢了（只报 403 等于没说）：{err}"
+        );
     }
 
     #[test]

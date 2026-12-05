@@ -18,7 +18,7 @@ VERSION := $(shell cat VERSION)
 GITREV  := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DIRTY   := $(shell git diff --quiet 2>/dev/null && echo "" || echo -dirty)
 
-.PHONY: help check build test run fmt clippy layers version clean
+.PHONY: help check build test run live fmt clippy layers version clean
 
 help:
 	@echo "agent_platform $(VERSION)$(DIRTY)  ($(GITREV))"
@@ -26,7 +26,8 @@ help:
 	@echo "  make check     ⭐ 开工自检：编译 + 测试 + 分层体检"
 	@echo "  make build     编译整个 workspace"
 	@echo "  make test      只跑测试"
-	@echo "  make run       跑大脑（脱机演示）"
+	@echo "  make run       跑大脑（脱机演示，不联网）"
+	@echo "  make live      ⚠️ 拿真 key 打一次真模型（会花钱 / 用额度）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
 	@echo "  make clippy    lint"
@@ -47,6 +48,12 @@ test:
 
 run:
 	@cargo run -q -p agentd
+
+# ⚠️ **不在 `make check` 里** —— 那条路必须不联网、不花钱。
+# ⛔ 密钥只从环境变量读（`LLM_KEY_ENV` 说读哪个，默认 DASHSCOPE_API_KEY）。
+# ⭐ 换端点/模型：`LLM_BASE_URL=… LLM_MODEL=… make live`
+live:
+	@cargo run -q -p brain-device --example live_chat
 
 layers:
 	@sh tools/check-layers.sh
