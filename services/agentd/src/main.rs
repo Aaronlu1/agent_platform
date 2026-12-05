@@ -10,30 +10,43 @@
 //!
 //! 跑法：`make run`（或 `cargo run -p agentd`）
 
-use brain_core::port::{Intent, Value};
-use brain_core::Brain;
+use brain_core::port::{Body, Intent, ToolSpec, Value};
+use brain_core::prompt::{system_prompt, Persona};
+use brain_core::{tools, Brain};
 use brain_device::{FakeBody, FakeLlm};
 
-const PERSONA: &str = "你是小小白，一个会走路的桌面机器人。回答要简短、口语化。";
-
-/// ⭐ 换真实现时，**只有这一行会变**：
-/// `Brain::new(LlmHttp::new(...), BodyCmd::new(...), PERSONA)`
+/// ⭐ **组装一个脑子** —— 这几行就是"真实现"将来唯一要改的地方：
+/// `Brain::new(LlmHttp::new(...), BodyCmd::new(...), prompt)`
 /// ⛔ 下面那些调用一个字都不用动 —— 这就是"接口住在 core"换来的东西。
-fn new_brain(llm: FakeLlm) -> Brain<FakeLlm, FakeBody> {
-    Brain::new(llm, FakeBody::new(), PERSONA)
+///
+/// ⚠️ **两处必须用同一份 `tools`**：提示词里写了"你可以走路"、
+///    工具表里却没有 = 模型会开始编。判据在 `tests/step3.rs` 里钉着。
+fn new_brain(llm: FakeLlm, persona: &Persona) -> Brain<FakeLlm, FakeBody> {
+    let body = FakeBody::new();
+    let tools: Vec<ToolSpec> = tools::enabled(persona.can_move);
+    let prompt = system_prompt(persona, &body.state(), &tools);
+    Brain::new(llm, body, prompt).with_tools(tools)
 }
 
 fn main() {
     println!("agentd —— 大脑（脱机演示）");
-    println!("⚠️ 真 LLM 客户端还没接，下面每一轮都走【假大脑】按脚本回答。");
+    println!("⚠️ 真 LLM 客户端还没接上，下面每一轮都走【假大脑】按脚本回答。");
     println!("⚠️ 假大脑不看你说了什么 —— 一个场景一个脑子，别把它当「会应答」的。\n");
 
+    // ── 先看看"送进模型的那段提示词"长什么样 ──
+    show_prompt("默认（能动身体）", &Persona::default());
+    show_prompt(
+        "关掉「允许动身体」之后",
+        &Persona { can_move: false, ..Persona::default() },
+    );
+
     // ── 正向：真的会产生意图 ──
-    scenario("聊两句（不动身体）", "你好呀", FakeLlm::say("你好呀，我是小小白。"));
+    scenario("聊两句（不动身体）", "你好呀", &Persona::default(), FakeLlm::say("你好呀，我是小小白。"));
 
     scenario(
         "往前走两步",
         "往前走两步",
+        &Persona::default(),
         FakeLlm::calls(
             "robot_walk",
             vec![
@@ -45,15 +58,21 @@ fn main() {
         ),
     );
 
-    scenario("站好挥挥手（一轮里两件事）", "站好然后挥挥手", FakeLlm::multi(vec![
-        brain_core::port::ToolCall::new("robot_set_mode").arg("mode", "stand"),
-        brain_core::port::ToolCall::new("robot_gesture").arg("name", "wave"),
-    ]));
+    scenario(
+        "站好挥挥手（一轮里两件事）",
+        "站好然后挥挥手",
+        &Persona::default(),
+        FakeLlm::multi(vec![
+            brain_core::port::ToolCall::new("robot_set_mode").arg("mode", "stand"),
+            brain_core::port::ToolCall::new("robot_gesture").arg("name", "wave"),
+        ]),
+    );
 
     // ── ⛔ 负向：故意喂坏的，看它是不是真被挡住 ──
     scenario(
         "⛔ 负向：速度越界（vx=5）",
         "冲过去",
+        &Persona::default(),
         FakeLlm::calls_then(
             "robot_walk",
             vec![("vx", Value::Num(5.0)), ("seconds", Value::Num(2.0))],
@@ -64,15 +83,35 @@ fn main() {
     scenario(
         "⛔ 负向：模型编了个不存在的工具",
         "飞一个",
+        &Persona::default(),
         FakeLlm::calls_then("robot_fly", vec![], "我好像没有这个本事。"),
+    );
+
+    scenario(
+        "⛔ 负向：参数名写错了",
+        "往前走",
+        &Persona::default(),
+        FakeLlm::calls_then(
+            "robot_walk",
+            vec![("速度", Value::Num(1.0)), ("seconds", Value::Num(2.0))],
+            "我重新说一遍，往前走两秒。",
+        ),
     );
 }
 
-fn scenario(title: &str, said: &str, llm: FakeLlm) {
+/// 把送进模型的 system 提示词打出来 —— ⭐ 这是"看不见的那一半"，值得看一眼。
+fn show_prompt(title: &str, persona: &Persona) {
+    println!("── 提示词：{title} ─────────────────────────");
+    let body = FakeBody::new();
+    let tools = tools::enabled(persona.can_move);
+    println!("{}\n", system_prompt(persona, &body.state(), &tools));
+}
+
+fn scenario(title: &str, said: &str, persona: &Persona, llm: FakeLlm) {
     println!("── {title} ─────────────────────────");
     println!("你：{said}");
 
-    let mut brain = new_brain(llm);
+    let mut brain = new_brain(llm, persona);
 
     match brain.turn(said) {
         Ok(report) => {

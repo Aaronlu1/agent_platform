@@ -24,11 +24,14 @@ pub struct FakeLlm {
     script: VecDeque<LlmOutcome>,
     /// 被问过几次 —— 判据用它断言"没有多余的一轮"。
     pub turns: usize,
+    /// ⭐ 它每次被问时**看到的那一整份对话**（含 system 提示词）——
+    /// 判据用它断言"提示词真的送出去了、而且带上了机器人状态"。
+    pub seen: Vec<Vec<Msg>>,
 }
 
 impl FakeLlm {
     pub fn new(script: Vec<LlmOutcome>) -> Self {
-        Self { script: script.into(), turns: 0 }
+        Self { script: script.into(), turns: 0, seen: Vec::new() }
     }
 
     /// 一轮只回话、不动身体（模拟"聊两句"）。
@@ -72,8 +75,9 @@ impl FakeLlm {
 }
 
 impl Llm for FakeLlm {
-    fn chat(&mut self, _msgs: &[Msg], _tools: &[ToolSpec]) -> Result<LlmOutcome, String> {
+    fn chat(&mut self, msgs: &[Msg], _tools: &[ToolSpec]) -> Result<LlmOutcome, String> {
         self.turns += 1;
+        self.seen.push(msgs.to_vec());
         Ok(self.script.pop_front().unwrap_or_default())
     }
 }

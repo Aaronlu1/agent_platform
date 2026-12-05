@@ -28,7 +28,9 @@
 
 pub mod brain;
 pub mod port;
+pub mod prompt;
 pub mod tools;
 
 pub use brain::{Brain, TurnReport};
-pub use port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Role, ToolCall, ToolSpec, Value};
+pub use port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Param, ParamKind, Role, ToolCall, ToolSpec, Value};
+pub use prompt::{system_prompt, Persona};

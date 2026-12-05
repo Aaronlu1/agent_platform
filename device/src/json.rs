@@ -75,6 +75,14 @@ impl Json {
         }
     }
 
+    /// 取对象成员表（判据要数"有几个成员"时用）。
+    pub fn as_obj(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
     /// 取值用的便捷构造（写测试和拼请求体时省事）。
     pub fn str(s: impl Into<String>) -> Json {
         Json::Str(s.into())

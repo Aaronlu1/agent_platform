@@ -433,7 +433,20 @@ fn value_json(v: &Value) -> Json {
     }
 }
 
+/// ⭐ **工具 → JSON Schema**。
+///
+/// ⚠️ 参数**全部来自 `core` 的那张参数表** —— 这边⛔ 一个字段都不自己编。
+///    这正是"schema 和校验同一份来源"（见 `core::tools` 的注释）：
+///    在这里另写一份，就会和校验**慢慢漂开**。
 fn tool_json(t: &ToolSpec) -> Json {
+    let mut props: Vec<(String, Json)> = Vec::new();
+    let mut required: Vec<Json> = Vec::new();
+    for p in t.params {
+        props.push((p.name.to_string(), param_json(p)));
+        if p.required {
+            required.push(Json::str(p.name));
+        }
+    }
     Json::Obj(vec![
         ("type".to_string(), Json::str("function")),
         (
@@ -445,15 +458,32 @@ fn tool_json(t: &ToolSpec) -> Json {
                     "parameters".to_string(),
                     Json::Obj(vec![
                         ("type".to_string(), Json::str("object")),
-                        // ⚠️ TODO（下一步）：参数逐个声明还没搬过来 ——
-                        //    现在模型只靠 description 里的说明填参数。
-                        //    要做的话得**先给 `core::ToolSpec` 加字段**（⛔ 不在这儿塞）。
-                        ("properties".to_string(), Json::Obj(Vec::new())),
+                        ("properties".to_string(), Json::Obj(props)),
+                        ("required".to_string(), Json::Arr(required)),
+                        // ⭐ 和 `ToolSpec::check` 里"不认识的参数要拒"**对上** ——
+                        //    两边说的是同一件事，别只改一边。
+                        ("additionalProperties".to_string(), Json::Bool(false)),
                     ]),
                 ),
             ]),
         ),
     ])
+}
+
+fn param_json(p: &brain_core::port::Param) -> Json {
+    let mut items: Vec<(String, Json)> = vec![("description".to_string(), Json::str(p.desc))];
+    match p.kind {
+        brain_core::port::ParamKind::Num { min, max } => {
+            items.push(("type".to_string(), Json::str("number")));
+            items.push(("minimum".to_string(), Json::Num(min)));
+            items.push(("maximum".to_string(), Json::Num(max)));
+        }
+        brain_core::port::ParamKind::Pick(list) => {
+            items.push(("type".to_string(), Json::str("string")));
+            items.push(("enum".to_string(), Json::Arr(list.iter().map(|s| Json::str(*s)).collect())));
+        }
+    }
+    Json::Obj(items)
 }
 
 // ─────────────────────────── 判据（不联网、不用密钥）───────────────────────────
@@ -619,5 +649,57 @@ mod tests {
         let text = format!("{c:?}");
         assert!(!text.contains("sk-"), "⛔ Debug 把密钥打出来了：{text}");
         assert!(text.contains("已隐去"));
+    }
+
+    // ── ⭐ 工具参数的 schema：**全部来自 core 那张参数表**（一个字段都不自己编）──
+
+    #[test]
+    fn 工具的_schema_带着区间和白名单() {
+        let mut c = client(&["data: [DONE]"]);
+        c.chat(&[Msg::user("走")], brain_core::tools::TOOLS).unwrap();
+
+        let body: Json = json::parse(&c.transport.seen_body.borrow()).unwrap();
+        let tools: Vec<Json> = body.get("tools").and_then(Json::as_arr).unwrap().to_vec();
+        let get = |name: &str| -> Json {
+            tools
+                .iter()
+                .find(|t| {
+                    t.get("function").and_then(|f| f.get("name")).and_then(Json::as_str) == Some(name)
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("工具表里没有 {name}"))
+        };
+        let params = |name: &str| -> Json {
+            get(name).get("function").and_then(|f| f.get("parameters")).cloned().unwrap()
+        };
+
+        // ── robot_walk：数字带区间、必填、不收多余参数 ──
+        let ps = params("robot_walk");
+        let vx = ps.get("properties").and_then(|p| p.get("vx")).cloned().unwrap();
+        assert_eq!(vx.get("type").and_then(Json::as_str), Some("number"));
+        assert_eq!(vx.get("minimum").and_then(Json::as_f64), Some(-1.0));
+        assert_eq!(vx.get("maximum").and_then(Json::as_f64), Some(1.0));
+
+        let req = ps.get("required").and_then(Json::as_arr).unwrap();
+        assert_eq!(req.len(), 1, "只有 seconds 是必填");
+        assert_eq!(req[0].as_str(), Some("seconds"));
+
+        assert_eq!(
+            ps.get("additionalProperties").and_then(Json::as_bool),
+            Some(false),
+            "要和 check() 那条「不认识的参数要拒」对上"
+        );
+
+        // ── robot_set_mode：白名单出成 enum ──
+        let mode = params("robot_set_mode").get("properties").and_then(|p| p.get("mode")).cloned().unwrap();
+        assert_eq!(mode.get("type").and_then(Json::as_str), Some("string"));
+        let list = mode.get("enum").and_then(Json::as_arr).unwrap();
+        assert!(list.iter().any(|v| v.as_str() == Some("stand")), "enum 里没有 stand");
+        assert_eq!(list.len(), brain_core::tools::MODES.len(), "enum 应该就是那张白名单");
+
+        // ── 无参数的工具：properties 空对象、required 空数组 ──
+        let ps = params("robot_estop");
+        assert_eq!(ps.get("properties").and_then(Json::as_obj).map(<[(String, Json)]>::len), Some(0));
+        assert_eq!(ps.get("required").and_then(Json::as_arr).map(<[Json]>::len), Some(0));
     }
 }

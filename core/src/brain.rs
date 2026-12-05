@@ -32,12 +32,28 @@ pub struct Brain<L: Llm, B: Body> {
     llm: L,
     body: B,
     msgs: Vec<Msg>,
+    tools: Vec<ToolSpec>,
     max_rounds: usize,
 }
 
 impl<L: Llm, B: Body> Brain<L, B> {
     pub fn new(llm: L, body: B, system: impl Into<String>) -> Self {
-        Self { llm, body, msgs: vec![Msg::system(system)], max_rounds: MAX_ROUNDS }
+        Self {
+            llm,
+            body,
+            msgs: vec![Msg::system(system)],
+            tools: tools::TOOLS.to_vec(),
+            max_rounds: MAX_ROUNDS,
+        }
+    }
+
+    /// ⭐ 换一份工具表（用 [`tools::enabled`] 裁过的）。
+    ///
+    /// ⚠️ **必须和提示词用的是同一份** —— 提示词写着"你可以走路"、
+    ///    工具表里却没有 = 模型会开始编。判据在 `step3.rs` 里钉着。
+    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
+        self.tools = tools;
+        self
     }
 
     pub fn with_max_rounds(mut self, n: usize) -> Self {
@@ -50,6 +66,16 @@ impl<L: Llm, B: Body> Brain<L, B> {
         &self.body
     }
 
+    /// 大模型那一头（只读）—— 判据要用它断言"**提示词真的送出去了**"。
+    pub fn llm(&self) -> &L {
+        &self.llm
+    }
+
+    /// 当前这一整份对话（只读）。
+    pub fn messages(&self) -> &[Msg] {
+        &self.msgs
+    }
+
     /// 身体（可写）—— 换实现、改配置用。
     pub fn body_mut(&mut self) -> &mut B {
         &mut self.body
@@ -60,9 +86,9 @@ impl<L: Llm, B: Body> Brain<L, B> {
         self.body.state()
     }
 
-    /// 给模型看的工具表。
-    pub fn tools(&self) -> &'static [ToolSpec] {
-        tools::TOOLS
+    /// 给模型看的工具表（可能被开关裁过）。
+    pub fn tools(&self) -> &[ToolSpec] {
+        &self.tools
     }
 
     /// 说一句，走完一整轮。
@@ -78,7 +104,7 @@ impl<L: Llm, B: Body> Brain<L, B> {
         for round in 1..=self.max_rounds {
             report.rounds = round;
 
-            let LlmOutcome { text, calls } = self.llm.chat(&self.msgs, tools::TOOLS)?;
+            let LlmOutcome { text, calls } = self.llm.chat(&self.msgs, &self.tools)?;
 
             if !text.is_empty() {
                 report.reply = text.clone();

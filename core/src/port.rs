@@ -123,11 +123,112 @@ impl ToolCall {
     }
 }
 
+/// 一个工具参数的**声明**。
+///
+/// ⭐ 这张表是**唯一来源**：模型的 schema（`device` 那边转成 JSON Schema）
+/// 和 安全门的校验（[`ToolSpec::check`]）**都从它来**。
+/// ⛔ 判据在 `tools.rs` 里有一条"**不许漂**"的机械检查 ——
+/// 两处各写一份的话，加了参数忘了校验就是**静默放行**。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Param {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub kind: ParamKind,
+    pub required: bool,
+}
+
+/// 参数能长什么样。⛔ **故意只有这两种** —— 和 [`Value`] 一一对得上。
+///
+/// ⚠️ 真需要"没有区间的数字"时**再加** —— ⛔ 不预先摆一个用不上的变体。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParamKind {
+    /// 数字，**带区间**（归一化速度 `-1..1` · 时长 `0.5..10` 都是这种）。
+    Num { min: f64, max: f64 },
+    /// 只能取白名单里的一个 —— 对应 JSON Schema 的 `enum`。
+    Pick(&'static [&'static str]),
+}
+
+impl ParamKind {
+    /// 给人看的类型名（报错用）。
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            ParamKind::Num { .. } => "数字",
+            ParamKind::Pick(_) => "字符串",
+        }
+    }
+}
+
 /// 给模型看的工具说明。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolSpec {
     pub name: &'static str,
     pub desc: &'static str,
+    pub params: &'static [Param],
+}
+
+impl ToolSpec {
+    pub fn param(&self, name: &str) -> Option<&'static Param> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    /// ⭐ **安全门的第一道：参数校验**。只查 [`ToolSpec::params`] 那一张表。
+    ///
+    /// ⛔ 三条都不许松：
+    /// 1. **必填缺了要拒**
+    /// 2. **类型 / 区间 / 白名单不对要拒** —— ⛔ 不静默改成合法值
+    ///    （症状是"模型以为它走了，其实没走"，最误导的那一类）
+    /// 3. ⭐ **不认识的参数也要拒** —— 模型的幻觉参数⛔ 不许被悄悄忽略掉
+    ///    （忽略了 = 用户以为生效了，其实没有）
+    pub fn check(&self, call: &ToolCall) -> Result<(), String> {
+        for p in self.params {
+            match call.args.iter().find(|(k, _)| k == p.name).map(|(_, v)| v) {
+                None => {
+                    if p.required {
+                        return Err(format!("缺少参数 {}", p.name));
+                    }
+                }
+                Some(v) => check_param(p, v)?,
+            }
+        }
+        for (k, _) in &call.args {
+            if self.param(k).is_none() {
+                return Err(format!("不认识的参数 {k}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_param(p: &Param, v: &Value) -> Result<(), String> {
+    match (p.kind, v) {
+        (ParamKind::Num { min, max }, Value::Num(n)) => {
+            if !(min..=max).contains(n) {
+                return Err(format!("{}={n} 超出 {min}..{max}", p.name));
+            }
+        }
+        (ParamKind::Pick(list), Value::Str(s)) => {
+            if !list.contains(&s.as_str()) {
+                return Err(format!("不认识的 {}「{s}」，只能是 {}", p.name, list.join(" / ")));
+            }
+        }
+        (kind, got) => {
+            return Err(format!(
+                "{} 要的是{}，给的是{}",
+                p.name,
+                kind.type_name(),
+                value_type_name(got)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn value_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Num(_) => "数字",
+        Value::Str(_) => "字符串",
+        Value::Bool(_) => "开关",
+    }
 }
 
 /// 模型一轮的产出：说的话 + 它要调的工具。

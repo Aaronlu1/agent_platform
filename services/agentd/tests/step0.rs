@@ -98,11 +98,11 @@ fn 越界的速度被安全门拒掉_而不是静默钳位() {
 
     assert!(report.intents.is_empty(), "⛔ 越界不许产生任何意图");
     assert!(b.body().intents.is_empty(), "⛔ 身体那侧更不许收到");
-    assert!(
-        report.refused.iter().any(|s| s.contains("超出归一化区间")),
-        "要如实说清为什么被拒：{:?}",
-        report.refused
-    );
+    // ⚠️ 断言**关键信息**（哪个参数、什么值、超出了哪一段），⛔ 不钉整句文案 ——
+    //    文案会因为参数表重构而变，钉死了就会到处假红。
+    let why = report.refused.join("；");
+    assert!(why.contains("vx=5"), "要说清是哪个参数、什么值：{why}");
+    assert!(why.contains("超出") && why.contains("-1..1"), "要说清超出哪一段：{why}");
 }
 
 #[test]
@@ -127,7 +127,9 @@ fn 白名单外的模式名被拒() {
     let report = b.turn("飞起来").unwrap();
 
     assert!(report.intents.is_empty());
-    assert!(report.refused.iter().any(|s| s.contains("不认识的模式")), "{:?}", report.refused);
+    let why = report.refused.join("；");
+    assert!(why.contains("fly"), "要说清是哪个值不行：{why}");
+    assert!(why.contains("只能是"), "要列出允许哪些：{why}");
 }
 
 #[test]
