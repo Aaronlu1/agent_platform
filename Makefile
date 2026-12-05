@@ -18,7 +18,7 @@ VERSION := $(shell cat VERSION)
 GITREV  := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DIRTY   := $(shell git diff --quiet 2>/dev/null && echo "" || echo -dirty)
 
-.PHONY: help check build test run live fmt clippy layers version clean
+.PHONY: help check build test run serve chat live fmt clippy layers version clean
 
 help:
 	@echo "agent_platform $(VERSION)$(DIRTY)  ($(GITREV))"
@@ -27,12 +27,17 @@ help:
 	@echo "  make build     编译整个 workspace"
 	@echo "  make test      只跑测试"
 	@echo "  make run       跑大脑（脱机演示，不联网）"
+	@echo "  make serve     ⭐ 起网页对话（127.0.0.1:8090，假大脑）"
+	@echo "  make chat      ⭐ 终端对话（假大脑）"
 	@echo "  make live      ⚠️ 拿真 key 打一次真模型（会花钱 / 用额度）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
 	@echo "  make clippy    lint"
 	@echo "  make version   版本戳"
 	@echo "  make clean     清掉构建产物"
+	@echo ""
+	@echo "  ⭐ 真模型：给上面三个加 LIVE=1（要求密钥已在环境里）"
+	@echo "     例：make serve LIVE=1 · make chat LIVE=1"
 
 # ⭐ 开工自检 —— 一条命令把"这套东西还是好的"证明一遍。
 #    ⚠️ 判据是**退出码**，不是"看着没问题"（同 radxa_platform 那条）。
@@ -46,8 +51,22 @@ build:
 test:
 	@cargo test --workspace
 
+# ⭐ 三个前端入口。默认**假大脑**（回声）—— 今天就能跑，不用密钥、不花钱。
+# ⚠️ `LIVE=1` 才用真模型（要求密钥已在环境变量里）。
+LIVE ?=
+LIVEARG := $(if $(LIVE),--live,)
+
 run:
-	@cargo run -q -p agentd
+	@cargo run -q -p agentd -- demo
+
+# ⭐ 网页对话（⛔ 默认只听本机；要听局域网自己给 HOST=0.0.0.0，而且你知道你在干什么）
+HOST ?= 127.0.0.1
+PORT ?= 8090
+serve:
+	@cargo run -q -p agentd -- serve $(LIVEARG) --host $(HOST) --port $(PORT)
+
+chat:
+	@cargo run -q -p agentd -- chat $(LIVEARG)
 
 # ⚠️ **不在 `make check` 里** —— 那条路必须不联网、不花钱。
 # ⛔ 密钥只从环境变量读（`LLM_KEY_ENV` 说读哪个，默认 DASHSCOPE_API_KEY）。

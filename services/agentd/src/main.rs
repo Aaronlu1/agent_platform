@@ -1,147 +1,203 @@
-//! # agentd —— 把 `core` + `device` 组装成一个能跑的东西
+//! # agentd —— 大脑服务：把 `core` + `device` 组装成一个**能用**的东西
 //!
-//! ⚠️ **本期它还只是个"脱机演示"** —— 真 LLM 客户端（`device::llm_http`）还没写。
-//!    所以现在跑起来看到的是**假大脑**在按脚本回答。
-//!    ⭐ 这不是占位符摆样子：它证明的是**组装这一步是通的** ——
-//!    `Brain<真实现, 真实现>` 和 `Brain<假, 假>` 是**同一个 Brain**。
+//! > **逻辑在 `core` · 实现在 `device` · 这里只组装和起壳。**
+//! > ⛔ 这个文件里不该有业务逻辑（有的话就是放错层了）。
 //!
-//! ⚠️ **假大脑是"脚本"，不是"会应答"** —— 它不看你说了什么，只按写好的顺序吐。
-//!    所以下面**一个场景配一个全新的脑子** —— 不然脚本会和对话错位，读起来像 bug。
+//! ```text
+//! agentd demo                                    脱机演示（假大脑按脚本，⛔ 不联网不花钱）
+//! agentd serve [--live] [--host H] [--port N]    网页对话（默认 127.0.0.1:8090）
+//! agentd chat  [--live]                          终端对话
+//! ```
 //!
-//! 跑法：`make run`（或 `cargo run -p agentd`）
+//! ⚠️ **`--live` 才用真模型**。不给就是假大脑：
+//! - `serve` 用 [`FakeLlm::echo`]（**回声**）—— 用来验管道，⛔ 不是智能
+//! - `chat` 同理
+//!
+//! ⭐ 这样 `agentd` **今天就能跑**（还没拿到额度也能把网页/终端这条路验通），
+//!    等额度到了，加一个 `--live` 就是真的。
 
-use brain_core::port::{Body, Intent, ToolSpec, Value};
-use brain_core::prompt::{system_prompt, Persona};
-use brain_core::{tools, Brain};
-use brain_device::{FakeBody, FakeLlm};
+mod app;
+mod demo;
+mod http;
+mod server;
 
-/// ⭐ **组装一个脑子** —— 这几行就是"真实现"将来唯一要改的地方：
-/// `Brain::new(LlmHttp::new(...), BodyCmd::new(...), prompt)`
-/// ⛔ 下面那些调用一个字都不用动 —— 这就是"接口住在 core"换来的东西。
-///
-/// ⚠️ **两处必须用同一份 `tools`**：提示词里写了"你可以走路"、
-///    工具表里却没有 = 模型会开始编。判据在 `tests/step3.rs` 里钉着。
-fn new_brain(llm: FakeLlm, persona: &Persona) -> Brain<FakeLlm, FakeBody> {
-    let body = FakeBody::new();
-    let tools: Vec<ToolSpec> = tools::enabled(persona.can_move);
-    let prompt = system_prompt(persona, &body.state(), &tools);
-    Brain::new(llm, body, prompt).with_tools(tools)
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+
+use brain_core::port::{Body, Llm};
+use brain_core::prompt::Persona;
+use brain_device::{CurlTransport, FakeBody, FakeLlm, LlmHttp};
+
+use crate::app::App;
+
+/// 服务要干什么。
+enum Mode {
+    Serve { host: String, port: u16 },
+    Chat,
 }
 
 fn main() {
-    println!("agentd —— 大脑（脱机演示）");
-    println!("⚠️ 真 LLM 客户端还没接上，下面每一轮都走【假大脑】按脚本回答。");
-    println!("⚠️ 假大脑不看你说了什么 —— 一个场景一个脑子，别把它当「会应答」的。\n");
-
-    // ── 先看看"送进模型的那段提示词"长什么样 ──
-    show_prompt("默认（能动身体）", &Persona::default());
-    show_prompt(
-        "关掉「允许动身体」之后",
-        &Persona { can_move: false, ..Persona::default() },
-    );
-
-    // ── 正向：真的会产生意图 ──
-    scenario("聊两句（不动身体）", "你好呀", &Persona::default(), FakeLlm::say("你好呀，我是小小白。"));
-
-    scenario(
-        "往前走两步",
-        "往前走两步",
-        &Persona::default(),
-        FakeLlm::calls(
-            "robot_walk",
-            vec![
-                ("vx", Value::Num(0.5)),
-                ("vy", Value::Num(0.0)),
-                ("vtheta", Value::Num(0.0)),
-                ("seconds", Value::Num(2.0)),
-            ],
-        ),
-    );
-
-    scenario(
-        "站好挥挥手（一轮里两件事）",
-        "站好然后挥挥手",
-        &Persona::default(),
-        FakeLlm::multi(vec![
-            brain_core::port::ToolCall::new("robot_set_mode").arg("mode", "stand"),
-            brain_core::port::ToolCall::new("robot_gesture").arg("name", "wave"),
-        ]),
-    );
-
-    // ── ⛔ 负向：故意喂坏的，看它是不是真被挡住 ──
-    scenario(
-        "⛔ 负向：速度越界（vx=5）",
-        "冲过去",
-        &Persona::default(),
-        FakeLlm::calls_then(
-            "robot_walk",
-            vec![("vx", Value::Num(5.0)), ("seconds", Value::Num(2.0))],
-            "哎呀，这个速度我做不了。",
-        ),
-    );
-
-    scenario(
-        "⛔ 负向：模型编了个不存在的工具",
-        "飞一个",
-        &Persona::default(),
-        FakeLlm::calls_then("robot_fly", vec![], "我好像没有这个本事。"),
-    );
-
-    scenario(
-        "⛔ 负向：参数名写错了",
-        "往前走",
-        &Persona::default(),
-        FakeLlm::calls_then(
-            "robot_walk",
-            vec![("速度", Value::Num(1.0)), ("seconds", Value::Num(2.0))],
-            "我重新说一遍，往前走两秒。",
-        ),
-    );
+    std::process::exit(run());
 }
 
-/// 把送进模型的 system 提示词打出来 —— ⭐ 这是"看不见的那一半"，值得看一眼。
-fn show_prompt(title: &str, persona: &Persona) {
-    println!("── 提示词：{title} ─────────────────────────");
+fn run() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // ── 解析参数（⛔ 不引 clap —— 就这么几个）──
+    let mut cmd: Option<String> = None;
+    let mut live = false;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8090;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--live" => live = true,
+            "--host" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => host = v.clone(),
+                    None => return usage("--host 后面要给个地址"),
+                }
+            }
+            "--port" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u16>().ok()) {
+                    Some(v) => port = v,
+                    None => return usage("--port 后面要给个 1–65535 的数"),
+                }
+            }
+            "-h" | "--help" | "help" => return help(),
+            other if other.starts_with('-') => return usage(&format!("不认识的选项 {other}")),
+            other => {
+                if cmd.is_some() {
+                    return usage("只给一个命令");
+                }
+                cmd = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let mode = match cmd.as_deref() {
+        Some("demo") => {
+            demo::run();
+            return 0;
+        }
+        Some("serve") => Mode::Serve { host, port },
+        Some("chat") => Mode::Chat,
+        Some(other) => return usage(&format!("不认识的命令 {other}")),
+        None => return help(),
+    };
+
+    // ── 组装：真模型 还是 假大脑 ──
+    let persona = Persona::default();
     let body = FakeBody::new();
-    let tools = tools::enabled(persona.can_move);
-    println!("{}\n", system_prompt(persona, &body.state(), &tools));
+
+    if live {
+        match LlmHttp::from_env(CurlTransport::default()) {
+            Ok(llm) => {
+                println!("⭐ 用真模型：{} @ {}\n", llm.config().model, llm.config().base_url);
+                run_app(Arc::new(App::new(persona, llm, body)), mode)
+            }
+            Err(why) => {
+                eprintln!("⛔ 起不了真模型：{why}");
+                eprintln!("   （⛔ 密钥只从环境变量读；加 --live 之前先 export 好）");
+                2
+            }
+        }
+    } else {
+        println!("（假大脑模式 —— 加 --live 才用真模型）\n");
+        run_app(Arc::new(App::new(persona, FakeLlm::echo(), body)), mode)
+    }
 }
 
-fn scenario(title: &str, said: &str, persona: &Persona, llm: FakeLlm) {
-    println!("── {title} ─────────────────────────");
-    println!("你：{said}");
-
-    let mut brain = new_brain(llm, persona);
-
-    match brain.turn(said) {
-        Ok(report) => {
-            if !report.reply.is_empty() {
-                println!("机器人：{}", report.reply);
+/// ⭐ 两种前端共用一个 `App` —— 于是"网页能聊"和"终端能聊"是**同一份大脑**。
+fn run_app<L, B>(app: Arc<App<L, B>>, mode: Mode) -> i32
+where
+    L: Llm + Send + Sync + 'static,
+    B: Body + Send + Sync + 'static,
+{
+    match mode {
+        Mode::Serve { host, port } => match server::serve(app, &host, port) {
+            Ok(()) => 0,
+            Err(why) => {
+                eprintln!("⛔ {why}");
+                2
             }
-            for intent in &report.intents {
-                println!("  ⭐ 下发给小脑：{}", describe(intent));
-            }
-            for no in &report.refused {
-                println!("  ⛔ 被拒：{no}");
-            }
-            println!("  （用了 {} 轮）", report.rounds);
-        }
-        // ⚠️ Err 只可能是"大模型那边错了"（网络/鉴权/限流）。
-        //    工具被拒、小脑拒绝**都不是** Err —— 它们要变成话回给模型。
-        Err(why) => println!("  ⛔ 大模型出错：{why}"),
+        },
+        Mode::Chat => cli_chat(&app),
     }
-    println!();
 }
 
-/// 把人话还回去 —— ⛔ 意图是给机器的，打印时要说人话。
-fn describe(intent: &Intent) -> String {
-    match intent {
-        Intent::SetMode { name } => format!("切模式 → {name}"),
-        Intent::Walk { vx, vy, wtheta, seconds } => {
-            format!("走 {seconds} 秒（vx={vx} vy={vy} wtheta={wtheta}）")
+/// 终端对话。⚠️ 和网页**共用同一个 `App`** —— 所以历史/提示词是一套。
+fn cli_chat<L, B>(app: &App<L, B>) -> i32
+where
+    L: Llm + Send + Sync + 'static,
+    B: Body + Send + Sync + 'static,
+{
+    println!("终端对话（打 exit 或 Ctrl-D 结束）");
+
+    let stdin = std::io::stdin();
+    loop {
+        print!("\n你：");
+        let _ = std::io::stdout().flush();
+
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break, // Ctrl-D
+            Ok(_) => {}
+            Err(why) => {
+                eprintln!("⛔ 读不了输入：{why}");
+                return 2;
+            }
         }
-        Intent::Gesture { name } => format!("做个动作 → {name}"),
-        Intent::Stop => "停下".to_string(),
-        Intent::Estop => "⛔ 急停".to_string(),
+        let said = line.trim();
+        if said.is_empty() {
+            continue;
+        }
+        if matches!(said, "exit" | "quit" | "/bye") {
+            break;
+        }
+
+        match app.say(said) {
+            Ok(report) => {
+                if !report.reply.trim().is_empty() {
+                    println!("小小白：{}", report.reply.trim());
+                }
+                for i in &report.intents {
+                    println!("  ⭐ 下发给小脑：{}", app::intent_text(i));
+                }
+                for x in &report.refused {
+                    println!("  ⛔ 被拒：{x}");
+                }
+            }
+            // ⚠️ 出错要把它说的话带上（可能带服务端原话），⛔ 不吞掉
+            Err(why) => println!("⛔ {why}"),
+        }
     }
+    println!("\n再见。");
+    0
+}
+
+fn usage(bad: &str) -> i32 {
+    eprintln!("⛔ {bad}\n");
+    help()
+}
+
+fn help() -> i32 {
+    println!(
+        "agentd —— 小小白的大脑\n\
+         \n\
+         用法：\n\
+         \x20 agentd demo                                    脱机演示（假大脑按脚本）\n\
+         \x20 agentd serve [--live] [--host H] [--port N]    网页对话（默认 127.0.0.1:8090）\n\
+         \x20 agentd chat  [--live]                          终端对话\n\
+         \n\
+         ⚠️ 不给 --live 就是假大脑（回声），只用来验管道，⛔ 不是智能。\n\
+         ⭐ --live 的密钥只从环境变量读（默认 DASHSCOPE_API_KEY）；\n\
+         \x20   端点/模型也能盖：LLM_BASE_URL / LLM_MODEL\n\
+         ⛔ 服务没有 HTTPS、没有登录 —— 默认只听 127.0.0.1，别往公网放。"
+    );
+    0
 }

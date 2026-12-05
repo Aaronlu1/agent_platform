@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use brain_core::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, ToolCall, ToolSpec, Value};
+use brain_core::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Role, ToolCall, ToolSpec, Value};
 
 // ─────────────────────────── 假大脑 ───────────────────────────
 
@@ -27,11 +27,22 @@ pub struct FakeLlm {
     /// ⭐ 它每次被问时**看到的那一整份对话**（含 system 提示词）——
     /// 判据用它断言"提示词真的送出去了、而且带上了机器人状态"。
     pub seen: Vec<Vec<Msg>>,
+    /// 回声模式（见 [`FakeLlm::echo`]）。
+    echo: bool,
 }
 
 impl FakeLlm {
     pub fn new(script: Vec<LlmOutcome>) -> Self {
-        Self { script: script.into(), turns: 0, seen: Vec::new() }
+        Self { script: script.into(), turns: 0, seen: Vec::new(), echo: false }
+    }
+
+    /// ⭐ 一个**只会重复你说的话**的假大脑 —— 专门用来验**管道通不通**
+    /// （网页能不能提交、提示词有没有刷新、历史留没留住）。
+    ///
+    /// ⛔ **它不是智能** —— 回的话前面顶着「（假大脑回声）」，
+    ///    免得有人（包括三个月后的你）把它当成真回答。
+    pub fn echo() -> Self {
+        Self { echo: true, ..Self::default() }
     }
 
     /// 一轮只回话、不动身体（模拟"聊两句"）。
@@ -78,6 +89,17 @@ impl Llm for FakeLlm {
     fn chat(&mut self, msgs: &[Msg], _tools: &[ToolSpec]) -> Result<LlmOutcome, String> {
         self.turns += 1;
         self.seen.push(msgs.to_vec());
+
+        if self.echo {
+            let last = msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .map(|m| m.text.clone())
+                .unwrap_or_default();
+            return Ok(LlmOutcome { text: format!("（假大脑回声）{last}"), calls: Vec::new() });
+        }
+
         Ok(self.script.pop_front().unwrap_or_default())
     }
 }

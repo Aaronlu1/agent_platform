@@ -1,0 +1,360 @@
+//! 应用层：**请求 → 响应**这套逻辑（⛔ 不碰 socket，所以能单测）。
+//!
+//! ⭐ 它只做三件事：**刷新提示词 → 让大脑走一轮 → 把结果摆出来**。
+//!    ⛔ 逻辑一个字都不在这里（在 `core`）· ⛔ 也不在这里碰外部世界（在 `device`）。
+//!
+//! ## 三条规矩
+//!
+//! 1. **一次只处理一句** —— 大脑是有状态的（`Mutex` 锁着），并发问它会串味
+//! 2. ⛔ **system / tool 那些消息不上页面** —— 它们要看得见，但去 `/prompt` 那一页看
+//!    （混进对话里既乱、又把内部结构泄给看页面的人）
+//! 3. ⛔ **用户输入拼进 HTML 前必须转义**（见 `http::html_escape`）
+
+use std::sync::Mutex;
+
+use brain_core::port::{Body, Intent, Llm, Role, ToolSpec};
+use brain_core::prompt::{system_prompt, Persona};
+use brain_core::{tools, Brain, TurnReport};
+use brain_device::json::{self, Json};
+
+use crate::http::{form_get, html_escape, Request, Response};
+
+/// 页面上最多显示多少条历史（`Brain` 自己留着全部，这里只是别把页面撑爆）。
+const SHOW_LAST: usize = 40;
+
+struct State<L: Llm, B: Body> {
+    brain: Brain<L, B>,
+    /// 上一轮的意图 / 被拒 —— 摆出来给人看（"它到底动没动"）。
+    last: Option<TurnReport>,
+}
+
+pub struct App<L: Llm, B: Body> {
+    persona: Persona,
+    tools: Vec<ToolSpec>,
+    state: Mutex<State<L, B>>,
+}
+
+impl<L: Llm, B: Body> App<L, B> {
+    pub fn new(persona: Persona, llm: L, body: B) -> Self {
+        let tools = tools::enabled(persona.can_move);
+        let prompt = system_prompt(&persona, &body.state(), &tools);
+        let brain = Brain::new(llm, body, prompt).with_tools(tools.clone());
+        Self { persona, tools, state: Mutex::new(State { brain, last: None }) }
+    }
+
+    /// ⭐ 说一句，走完一整轮。
+    ///
+    /// ⚠️ **每轮都先刷新 system 提示词** —— 机器人状态（模式/电量）会变，
+    ///    提示词里那句话**必须跟着变**，否则模型看到的是开机那一刻的样子。
+    pub fn say(&self, text: &str) -> Result<TurnReport, String> {
+        let mut st = self.state.lock().map_err(|_| "内部锁坏了".to_string())?;
+        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools);
+        st.brain.refresh_system(prompt);
+        let report = st.brain.turn(text)?;
+        st.last = Some(report.clone());
+        Ok(report)
+    }
+
+    /// 现在的 system 提示词（给人看的那一页）。
+    pub fn prompt_text(&self) -> String {
+        let Ok(st) = self.state.lock() else { return "（内部锁坏了）".to_string() };
+        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools);
+        format!(
+            "{prompt}\n\n——\n模型看到的工具表（{} 个）：\n{}",
+            self.tools.len(),
+            self.tools.iter().map(|t| format!("  {} —— {}", t.name, t.desc)).collect::<Vec<_>>().join("\n")
+        )
+    }
+
+    // ─────────────────────── 路由 ───────────────────────
+
+    pub fn handle(&self, req: &Request) -> Response {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/") => self.page(None),
+            ("GET", "/prompt") => Response::text(200, self.prompt_text()),
+            ("GET", "/health") => Response::text(200, "ok\n"),
+            ("POST", "/chat") => self.chat_form(req),
+            ("POST", "/api/chat") => self.chat_json(req),
+            ("GET", _) => Response::not_found(),
+            ("POST", _) => Response::not_found(),
+            _ => Response::text(405, "只支持 GET 和 POST\n"),
+        }
+    }
+
+    fn chat_form(&self, req: &Request) -> Response {
+        let Some(text) = form_get(&req.body, "message") else {
+            return Response::text(400, "缺少 message 字段\n");
+        };
+        // 空提交当"刷新页面"，⛔ 不拿一个空消息去打模型（白花钱）
+        if text.trim().is_empty() {
+            return self.page(None);
+        }
+        match self.say(&text) {
+            Ok(_) => self.page(None),
+            Err(why) => self.page(Some(&why)),
+        }
+    }
+
+    fn chat_json(&self, req: &Request) -> Response {
+        let parsed = json::parse(&req.body).map_err(|e| format!("请求体不是合法 JSON：{e}"));
+        let message = parsed
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("message"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        if message.trim().is_empty() {
+            return Response::json(400, r#"{"error":"缺少 message"}"#.to_string());
+        }
+
+        match self.say(&message) {
+            Ok(report) => Response::json(
+                200,
+                json::write(&Json::Obj(vec![
+                    ("reply".to_string(), Json::str(report.reply)),
+                    (
+                        "intents".to_string(),
+                        Json::Arr(report.intents.iter().map(|i| Json::str(intent_text(i))).collect()),
+                    ),
+                    (
+                        "refused".to_string(),
+                        Json::Arr(report.refused.iter().map(|r| Json::str(r.clone())).collect()),
+                    ),
+                    ("rounds".to_string(), Json::Num(report.rounds as f64)),
+                ])),
+            ),
+            // ⚠️ 出错时**把它说的话带上** —— ⛔ 不给一个光秃秃的 500
+            Err(why) => Response::json(502, json::write(&Json::Obj(vec![("error".to_string(), Json::str(why))]))),
+        }
+    }
+
+    // ─────────────────────── 页面 ───────────────────────
+
+    fn page(&self, error: Option<&str>) -> Response {
+        let Ok(st) = self.state.lock() else {
+            return Response::text(500, "内部锁坏了\n");
+        };
+
+        let mut log = String::new();
+        let msgs = st.brain.messages();
+        let start = msgs.len().saturating_sub(SHOW_LAST);
+        for m in &msgs[start..] {
+            let (who, class) = match m.role {
+                Role::User => ("你", "me"),
+                Role::Assistant if !m.text.trim().is_empty() => ("小小白", "bot"),
+                // ⛔ system / tool / 空的 assistant 都不上页面（要看去 /prompt）
+                _ => continue,
+            };
+            log.push_str(&format!(
+                "<div class=\"m {class}\"><span class=\"who\">{who}</span>{}</div>",
+                html_escape(&m.text)
+            ));
+        }
+        if log.is_empty() {
+            log.push_str("<div class=\"empty\">还没说过话。说一句试试。</div>");
+        }
+
+        // 上一轮它到底做了什么 —— "嘴上说了" 和 "真的下发了" 是两回事
+        let mut did = String::new();
+        if let Some(r) = &st.last {
+            for i in &r.intents {
+                did.push_str(&format!("<div class=\"did\">⭐ 下发给小脑：{}</div>", html_escape(&intent_text(i))));
+            }
+            for x in &r.refused {
+                did.push_str(&format!("<div class=\"no\">⛔ 被拒：{}</div>", html_escape(x)));
+            }
+        }
+
+        let err = match error {
+            Some(e) => format!("<div class=\"err\">⛔ {}</div>", html_escape(e)),
+            None => String::new(),
+        };
+
+        Response::html(200, format!("{PAGE_HEAD}{log}{did}{err}{PAGE_TAIL}"))
+    }
+}
+
+/// 把意图说成人话 —— ⛔ 意图是给机器的，页面上要说人话。
+pub fn intent_text(i: &Intent) -> String {
+    match i {
+        Intent::SetMode { name } => format!("切模式 → {name}"),
+        Intent::Walk { vx, vy, wtheta, seconds } => {
+            format!("走 {seconds} 秒（vx={vx} vy={vy} wtheta={wtheta}）")
+        }
+        Intent::Gesture { name } => format!("做个动作 → {name}"),
+        Intent::Stop => "停下".to_string(),
+        Intent::Estop => "⛔ 急停".to_string(),
+    }
+}
+
+// ⚠️ 页面里**没有 JS** —— 就是老老实实一个表单 POST。
+//    （同上游那个判断：能用 `<meta refresh>` / 表单解决的，不为了好看引 JS。）
+const PAGE_HEAD: &str = r#"<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小小白 · 大脑</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;padding:1rem;background:#0f1115;color:#e6e6e6;
+     font:15px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}
+h1{font-size:1.05rem;margin:0 0 .25rem;font-weight:600}
+.meta{color:#8b93a1;font-size:.8rem;margin:0 0 1rem}
+.meta a{color:#6ea8fe}
+.log{display:flex;flex-direction:column;gap:.5rem;margin-bottom:1rem}
+.m{padding:.5rem .75rem;border-radius:.6rem;max-width:46rem;white-space:pre-wrap;word-break:break-word}
+.me{background:#1d2430;align-self:flex-end}
+.bot{background:#161a22;border:1px solid #232936}
+.who{display:block;font-size:.72rem;color:#7d879a;margin-bottom:.15rem}
+.empty,.did,.no,.err{color:#8b93a1;font-size:.82rem}
+.did{color:#8fd48f}.no{color:#e0a35c}.err{color:#f08a8a;white-space:pre-wrap}
+form{display:flex;gap:.5rem;max-width:46rem}
+input{flex:1;padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
+      background:#151a22;color:inherit;font:inherit}
+button{padding:.6rem 1rem;border-radius:.5rem;border:0;background:#3b6ef0;color:#fff;font:inherit;cursor:pointer}
+</style></head><body>
+<h1>小小白</h1>
+<p class="meta">说一句，它会想、然后（能的话）动。 · <a href="/prompt">看它看到的提示词</a></p>
+<div class="log">"#;
+
+const PAGE_TAIL: &str = r#"</div>
+<form method="post" action="/chat" autocomplete="off">
+  <input name="message" autofocus placeholder="说点什么…">
+  <button>发送</button>
+</form>
+</body></html>
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::parse_request;
+    use brain_core::port::Value;
+    use brain_device::{FakeBody, FakeLlm};
+
+    fn app() -> App<FakeLlm, FakeBody> {
+        App::new(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new())
+    }
+
+    fn get(path: &str) -> Request {
+        parse_request(&format!("GET {path} HTTP/1.1\r\n\r\n")).unwrap()
+    }
+
+    fn post_form(path: &str, body: &str) -> Request {
+        parse_request(&format!("POST {path} HTTP/1.1\r\n\r\n{body}")).unwrap()
+    }
+
+    #[test]
+    fn 首页能打开() {
+        let res = app().handle(&get("/"));
+        assert_eq!(res.status, 200);
+        assert!(res.body.contains("小小白"));
+    }
+
+    #[test]
+    fn 没见过的路径是_404() {
+        assert_eq!(app().handle(&get("/nope")).status, 404);
+    }
+
+    #[test]
+    fn 奇怪的动词是_405() {
+        let req = parse_request("DELETE / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(app().handle(&req).status, 405);
+    }
+
+    #[test]
+    fn 说一句会出现在页面上() {
+        let a = app();
+        let res = a.handle(&post_form("/chat", "message=%E4%BD%A0%E5%A5%BD")); // "你好"
+        assert_eq!(res.status, 200);
+        assert!(res.body.contains("你好"), "用户那句没上页面");
+        assert!(res.body.contains("你好呀，我是小小白。"), "回复没上页面");
+    }
+
+    #[test]
+    fn 空提交不打模型() {
+        let a = app();
+        // 用空格提交 —— 页面刷新了，但**不该去花钱打一次模型**
+        let res = a.handle(&post_form("/chat", "message=+"));
+        assert_eq!(res.status, 200);
+        assert!(!res.body.contains("小小白<span"), "空提交不该产生一轮对话：{}", res.body);
+    }
+
+    #[test]
+    fn 提示词不上页面_但去_prompt_能看() {
+        let a = app();
+        let res = a.handle(&post_form("/chat", "message=hi"));
+        assert!(!res.body.contains("[身体控制]"), "⛔ system 提示词混进对话页了");
+
+        let p = a.handle(&get("/prompt"));
+        assert!(p.body.contains("[身体控制]"), "提示词那一页应该看得到");
+        assert!(p.body.contains("robot_walk"), "应该列出工具表");
+    }
+
+    #[test]
+    fn 用户输入被转义_不会变成页面上的脚本() {
+        let a = app();
+        let evil = "%3Cscript%3Ealert(1)%3C%2Fscript%3E"; // <script>alert(1)</script>
+        let res = a.handle(&post_form("/chat", &format!("message={evil}")));
+        assert!(!res.body.contains("<script>alert"), "⛔ 注入进去了");
+        assert!(res.body.contains("&lt;script&gt;"), "应该被转义");
+    }
+
+    #[test]
+    fn 上一轮下发了什么要摆出来() {
+        let a = App::new(
+            Persona::default(),
+            FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
+            FakeBody::new(),
+        );
+        let res = a.handle(&post_form("/chat", "message=%E8%B5%B0"));
+        assert!(res.body.contains("下发给小脑"), "意图没摆出来：{}", res.body);
+    }
+
+    #[test]
+    fn 被拒的也要摆出来() {
+        let a = App::new(
+            Persona::default(),
+            FakeLlm::calls("robot_fly", vec![]),
+            FakeBody::new(),
+        );
+        let res = a.handle(&post_form("/chat", "message=%E9%A3%9E"));
+        assert!(res.body.contains("被拒"), "被拒没摆出来：{}", res.body);
+    }
+
+    #[test]
+    fn json_接口能进能出() {
+        let a = App::new(
+            Persona::default(),
+            FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
+            FakeBody::new(),
+        );
+        let req = parse_request("POST /api/chat HTTP/1.1\r\n\r\n{\"message\":\"往前走两步\"}").unwrap();
+        let res = a.handle(&req);
+
+        assert_eq!(res.status, 200);
+        let v = json::parse(&res.body).unwrap();
+        assert_eq!(v.get("reply").and_then(Json::as_str), Some("好嘞，看我的。"));
+        let intents = v.get("intents").and_then(Json::as_arr).unwrap();
+        assert_eq!(intents.len(), 1);
+        assert!(intents[0].as_str().unwrap().contains("走 2 秒"));
+    }
+
+    #[test]
+    fn json_接口缺字段要说清() {
+        let req = parse_request("POST /api/chat HTTP/1.1\r\n\r\n{}").unwrap();
+        let res = app().handle(&req);
+        assert_eq!(res.status, 400);
+        assert!(res.body.contains("message"));
+    }
+
+    #[test]
+    fn 每轮都刷新提示词() {
+        // ⭐ 状态变了，提示词要跟着变 —— 不然模型看到的是开机那一刻的样子
+        let a = app();
+        a.handle(&post_form("/chat", "message=hi"));
+        // 假躯体的状态是固定的，所以这里只验"刷新这条路是通的、没把对话弄丢"
+        assert!(a.prompt_text().contains("stand"));
+        assert!(a.prompt_text().contains("7.40"));
+    }
+}

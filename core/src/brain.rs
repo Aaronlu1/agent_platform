@@ -3,7 +3,7 @@
 //! ⭐ 这是"**想**"的那一半。它**不认识**大模型是谁、身体是什么 ——
 //!    全靠 [`crate::port::Llm`] 和 [`crate::port::Body`] 两个接口。
 
-use crate::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, ToolSpec};
+use crate::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Role, ToolSpec};
 use crate::tools::{self, Action};
 
 /// 一轮里最多让模型调几次工具。
@@ -74,6 +74,21 @@ impl<L: Llm, B: Body> Brain<L, B> {
     /// 当前这一整份对话（只读）。
     pub fn messages(&self) -> &[Msg] {
         &self.msgs
+    }
+
+    /// ⭐ 换掉 system 提示词 —— **机器人状态会变（模式/电量），提示词要跟着刷**。
+    ///
+    /// ⚠️ 只动 `msgs[0]`：**对话本身一个字都不碰**
+    ///    （用户说过什么、模型回过什么，都留着）。
+    /// ⛔ 也不清空历史 —— 那是 `Brain` 的职责之外的事（要重开就换一个 `Brain`）。
+    pub fn refresh_system(&mut self, system: impl Into<String>) {
+        let text = system.into();
+        match self.msgs.first_mut() {
+            Some(m) if m.role == Role::System => m.text = text,
+            // 理论上到不了这儿（构造时就放了一条 system）。
+            // 真到了就补齐 —— ⛔ 大脑里 panic 是不能接受的。
+            _ => self.msgs.insert(0, Msg::system(text)),
+        }
     }
 
     /// 身体（可写）—— 换实现、改配置用。
@@ -227,6 +242,24 @@ mod tests {
         let r = b.turn("往前走两步").unwrap(); // ⭐ 不是 Err
         assert!(r.intents.is_empty());
         assert_eq!(r.refused, vec!["robot_walk：电量太低".to_string()]);
+    }
+
+    #[test]
+    fn 刷新提示词不动对话() {
+        let llm = StubLlm { out: vec![LlmOutcome { text: "好".into(), calls: vec![] }], seen_tools: 0 };
+        let mut b = Brain::new(llm, StubBody::default(), "旧提示词");
+        b.turn("你好").unwrap();
+        let before = b.messages().len();
+
+        b.refresh_system("新提示词");
+
+        assert_eq!(b.messages().len(), before, "⛔ 刷新提示词不该动对话");
+        assert_eq!(b.messages()[0].role, Role::System);
+        assert_eq!(b.messages()[0].text, "新提示词");
+        assert!(
+            b.messages().iter().any(|m| m.role == Role::User && m.text == "你好"),
+            "⛔ 用户说过的话被弄丢了"
+        );
     }
 
     #[test]
