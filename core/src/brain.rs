@@ -82,13 +82,20 @@ impl<L: Llm, B: Body> Brain<L, B> {
 
             if !text.is_empty() {
                 report.reply = text.clone();
-                self.msgs.push(Msg::assistant(text));
             }
 
             // 不要工具了 ⇒ 这轮结束
             if calls.is_empty() {
+                if !text.is_empty() {
+                    self.msgs.push(Msg::assistant(text));
+                }
                 return Ok(report);
             }
+
+            // ⭐ 把"这一轮要调哪些工具"**记进对话** ——
+            //    下面的 tool 结果要指回这里，否则协议上对不上号。
+            //    ⚠️ 即使 text 是空的也要记（模型常常先调工具再说话）。
+            self.msgs.push(Msg::assistant_calling(text, calls.clone()));
 
             for call in &calls {
                 let back = match tools::action_of(call) {
@@ -116,7 +123,7 @@ impl<L: Llm, B: Body> Brain<L, B> {
                         }
                     },
                 };
-                self.msgs.push(Msg::tool(back));
+                self.msgs.push(Msg::tool_result(&call.id, back));
             }
         }
 

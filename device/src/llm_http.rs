@@ -1,0 +1,623 @@
+//! 真 LLM 客户端：**OpenAI 兼容 + 流式**。
+//!
+//! ## ⭐ 传输层为什么是 `curl`（两条都验过）
+//!
+//! 1. ⛔ **Rust std 没有 TLS**（只有 `TcpStream`）—— 纯 std 发不出 `https://`
+//! 2. ⛔ **crates.io 拉不动**（🧪 `cargo` 报"30 秒 0 字节"，而 `curl` 直连同一域名**又通**
+//!    ⇒ 时好时坏，加了依赖就是**构建时好时坏**）
+//!
+//! ⇒ 借 `curl` 当传输层。⭐ **这不是新发明，是照抄你们的既有做法**：
+//!   `radxa_platform` 的 `device` 也是**调外部命令**（`stty`），
+//!   而且他们的注释明说了「**调外部命令，不算依赖**」。
+//!
+//! ## ⛔ 密钥不许进 `argv`
+//!
+//! `ps` 看得见命令行 —— 所以：
+//! - 密钥走 **curl 的配置文件**（`--config`），不进 `argv`
+//! - 请求体走**文件**（`--data-binary @…`），不进 `argv`
+//! - 那个临时目录 `0700`、里面两个文件 `0600`，用完就删
+//!
+//! ⭐ 这一条对着 [02-密钥与安全](../../../cmemory/02-密钥与安全.md) 那三条红线写。
+
+use std::io::{BufRead, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use brain_core::port::{Llm, LlmOutcome, Msg, Role, ToolCall, ToolSpec, Value};
+
+use crate::json::{self, Json};
+
+/// 各地的 **OpenAI 兼容**端点（🧪 官方 Base URL 总览，2026-12-05 核）。
+///
+/// ⚠️⚠️ **API Key 是分地域的** —— 官方原文：「**各地域的 API Key 不同**」。
+///     北京拿的 key 配新加坡的 URL = **401**。
+pub const BASE_URL_CN_BEIJING: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+pub const BASE_URL_SINGAPORE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+pub const BASE_URL_US_EAST: &str = "https://dashscope-us.aliyuncs.com/compatible-mode/v1";
+
+/// 客户端配置。
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub base_url: String,
+    pub model: String,
+    /// ⛔ **只记变量名，不记值** —— 值从环境读。
+    pub key_env: String,
+    pub temperature: f64,
+    pub max_tokens: u32,
+}
+
+impl Config {
+    /// 阿里云百炼（北京）的默认值。
+    pub fn dashscope(model: impl Into<String>) -> Self {
+        Self {
+            base_url: BASE_URL_CN_BEIJING.to_string(),
+            model: model.into(),
+            key_env: "DASHSCOPE_API_KEY".to_string(),
+            temperature: 0.7,
+            max_tokens: 1024,
+        }
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+}
+
+// ─────────────────────────── 传输层 ───────────────────────────
+
+/// 把一句请求发出去，并把响应**按行**交回来。
+///
+/// ⭐ **抽成 trait 是为了可测**：测试塞一个"重放录制好的 SSE"的实现进去，
+///    于是整个客户端**不联网、不用密钥**就能验（同 `fake` 那个路子）。
+pub trait Transport {
+    fn post_sse(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &str,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<(), String>;
+}
+
+/// 真传输：`curl`。
+#[derive(Debug, Clone)]
+pub struct CurlTransport {
+    pub curl: String,
+    pub timeout_s: u32,
+}
+
+impl Default for CurlTransport {
+    fn default() -> Self {
+        Self { curl: "curl".to_string(), timeout_s: 120 }
+    }
+}
+
+impl Transport for CurlTransport {
+    fn post_sse(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &str,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        let dir = scratch_dir()?;
+        let result = self.run_in(&dir, url, headers, body, on_line);
+        // ⚠️ 无论成败都清掉（里面可能有密钥）
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+}
+
+impl CurlTransport {
+    fn run_in(
+        &self,
+        dir: &Path,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &str,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        let body_path = dir.join("body.json");
+        let conf_path = dir.join("curl.conf");
+        write_private(&body_path, body)?;
+
+        // ⚠️ 密钥在这个文件里，不在 argv 里。
+        let mut conf = String::new();
+        conf.push_str(&format!("url = \"{}\"\n", conf_escape(url)));
+        conf.push_str(&format!("data-binary = \"@{}\"\n", body_path.display()));
+        conf.push_str("request = \"POST\"\n");
+        conf.push_str("silent\nshow-error\nno-buffer\nfail-with-body\n");
+        conf.push_str(&format!("max-time = {}\n", self.timeout_s));
+        for (k, v) in headers {
+            conf.push_str(&format!("header = \"{}: {}\"\n", conf_escape(k), conf_escape(v)));
+        }
+        write_private(&conf_path, &conf)?;
+
+        let mut child = Command::new(&self.curl)
+            .arg("--config")
+            .arg(&conf_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("起不了 curl（{}）：{e}", self.curl))?;
+
+        // 流式：一边到一边交出去，⛔ 不攒完再处理
+        if let Some(stdout) = child.stdout.take() {
+            for line in BufReader::new(stdout).lines() {
+                let line = line.map_err(|e| format!("读 curl 输出失败：{e}"))?;
+                on_line(&line);
+            }
+        }
+
+        let out = child.wait_with_output().map_err(|e| format!("等 curl 失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "curl 退出码 {}：{}",
+                out.status.code().unwrap_or(-1),
+                err.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 一个只有自己能进的临时目录（`0700`）。
+fn scratch_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    for n in 0..100 {
+        let p = base.join(format!("agentd-{}-{}", std::process::id(), n));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("建不了临时目录 {}：{e}", p.display())),
+        }
+    }
+    Err("临时目录名字用完了".to_string())
+}
+
+/// 写一个 `0600` 的文件（里面有密钥，⛔ 不许别人读）。
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+    f.write_all(text.as_bytes()).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+}
+
+/// curl 配置文件的值要转义 `\` 和 `"`。
+fn conf_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// ─────────────────────────── 客户端 ───────────────────────────
+
+/// 真客户端。⭐ `Debug` 是手写的 —— **不许把 key 打出来**。
+pub struct LlmHttp<T: Transport> {
+    cfg: Config,
+    transport: T,
+    key: String,
+}
+
+impl<T: Transport> std::fmt::Debug for LlmHttp<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmHttp")
+            .field("base_url", &self.cfg.base_url)
+            .field("model", &self.cfg.model)
+            .field("key", &"<已隐去>")
+            .finish()
+    }
+}
+
+impl<T: Transport> LlmHttp<T> {
+    pub fn new(cfg: Config, transport: T, key: impl Into<String>) -> Self {
+        Self { cfg, transport, key: key.into() }
+    }
+
+    /// ⭐ **生产入口**：密钥从**环境变量**读 —— ⛔ 不进代码、不进仓库、不进日志。
+    pub fn from_env(transport: T) -> Result<Self, String> {
+        let cfg = Config::dashscope("qwen-plus");
+        let key = std::env::var(&cfg.key_env)
+            .map_err(|_| format!("环境变量 {} 没设（⛔ 密钥不许写进代码）", cfg.key_env))?;
+        if key.trim().is_empty() {
+            return Err(format!("环境变量 {} 是空的", cfg.key_env));
+        }
+        Ok(Self::new(cfg, transport, key))
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// 拼请求体。⚠️ 单独一个方法 —— 判据要能**只看它**，不用联网。
+    pub fn body_json(&self, msgs: &[Msg], tools: &[ToolSpec]) -> String {
+        let mut items: Vec<(String, Json)> = vec![
+            ("model".to_string(), Json::str(self.cfg.model.clone())),
+            ("messages".to_string(), Json::Arr(msgs.iter().map(msg_json).collect())),
+            ("stream".to_string(), Json::Bool(true)),
+            ("temperature".to_string(), Json::Num(self.cfg.temperature)),
+            ("max_tokens".to_string(), Json::Num(f64::from(self.cfg.max_tokens))),
+        ];
+        if !tools.is_empty() {
+            items.push(("tools".to_string(), Json::Arr(tools.iter().map(tool_json).collect())));
+        }
+        json::write(&Json::Obj(items))
+    }
+}
+
+impl<T: Transport> Llm for LlmHttp<T> {
+    fn chat(&mut self, msgs: &[Msg], tools: &[ToolSpec]) -> Result<LlmOutcome, String> {
+        let body = self.body_json(msgs, tools);
+        let headers: Vec<(&str, String)> = vec![
+            ("Content-Type", "application/json".to_string()),
+            ("Accept", "text/event-stream".to_string()),
+            ("Authorization", format!("Bearer {}", self.key)),
+        ];
+
+        let mut out = StreamAccum::default();
+        let url = self.cfg.endpoint();
+        let mut on_line = |line: &str| out.push_line(line);
+
+        self.transport.post_sse(&url, &headers, &body, &mut on_line)?;
+        out.finish()
+    }
+}
+
+// ─────────────────────────── SSE 解析 ───────────────────────────
+
+/// 一趟流水的累加器。
+///
+/// ⚠️ 它**只管把碎片拼起来**，不做任何业务判断 —— 判断（合法不合法）在 `core` 的安全门。
+#[derive(Debug, Default)]
+struct StreamAccum {
+    text: String,
+    calls: std::collections::BTreeMap<usize, PartialCall>,
+    error: Option<String>,
+    done: bool,
+}
+
+#[derive(Debug, Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    args: String,
+}
+
+impl StreamAccum {
+    fn push_line(&mut self, line: &str) {
+        let line = line.trim();
+        let Some(payload) = line.strip_prefix("data:") else {
+            // ⚠️ 非 data: 的行不是协议的一部分（空行、或出错时的响应体）——
+            //    出错那条路 curl 会退非零，信息在 stderr 里，这里不猜。
+            return;
+        };
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        if payload.is_empty() {
+            return;
+        }
+        let Ok(v) = json::parse(payload) else {
+            // ⚠️ 单行坏了**不整趟失败** —— 流式里丢一行比崩掉好（上游那条：容忍漏读）
+            return;
+        };
+        if let Some(err) = v.get("error") {
+            self.error = Some(err.get("message").and_then(Json::as_str).unwrap_or("未知错误").to_string());
+            return;
+        }
+        let Some(choice) = v.get("choices").and_then(Json::as_arr).and_then(|a| a.first()) else {
+            return;
+        };
+        let Some(delta) = choice.get("delta") else { return };
+
+        if let Some(c) = delta.get("content").and_then(Json::as_str) {
+            self.text.push_str(c);
+        }
+        // ⭐ 工具调用是**碎着来的**：靠 `index` 认领，`arguments` 一段段拼
+        if let Some(arr) = delta.get("tool_calls").and_then(Json::as_arr) {
+            for piece in arr {
+                let idx = piece.get("index").and_then(Json::as_f64).unwrap_or(0.0) as usize;
+                let slot = self.calls.entry(idx).or_default();
+                if let Some(id) = piece.get("id").and_then(Json::as_str) {
+                    slot.id = id.to_string();
+                }
+                if let Some(f) = piece.get("function") {
+                    if let Some(n) = f.get("name").and_then(Json::as_str) {
+                        slot.name.push_str(n);
+                    }
+                    if let Some(a) = f.get("arguments").and_then(Json::as_str) {
+                        slot.args.push_str(a);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<LlmOutcome, String> {
+        if let Some(e) = self.error {
+            return Err(format!("模型那边报错：{e}"));
+        }
+        let mut calls = Vec::new();
+        for (_, p) in self.calls {
+            if p.name.is_empty() {
+                continue;
+            }
+            calls.push(ToolCall {
+                id: if p.id.is_empty() { "call_0".to_string() } else { p.id },
+                name: p.name,
+                args: args_of(&p.args)?,
+            });
+        }
+        Ok(LlmOutcome { text: self.text, calls })
+    }
+}
+
+/// 把模型给的参数 JSON 变成 `core` 的参数表。
+fn args_of(text: &str) -> Result<Vec<(String, Value)>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new()); // 不带参数的工具是合法的
+    }
+    let v = json::parse(text).map_err(|e| format!("工具参数不是合法 JSON：{e}"))?;
+    let Json::Obj(items) = v else {
+        return Err("工具参数应该是一个对象".to_string());
+    };
+    Ok(items.into_iter().filter_map(|(k, v)| value_of(v).map(|val| (k, val))).collect())
+}
+
+/// JSON → `core::port::Value`。
+fn value_of(v: Json) -> Option<Value> {
+    match v {
+        Json::Num(n) => Some(Value::Num(n)),
+        Json::Str(s) => Some(Value::Str(s)),
+        Json::Bool(b) => Some(Value::Bool(b)),
+        // ⚠️ core 的 Value **故意只有这三种**。数组/对象在这儿**丢掉**。
+        //    ⚠️ 将来真要传数组（比如动作序列的 steps），得**先扩 core 的 Value** ——
+        //    ⛔ 不是在实现里塞个私货绕过去。
+        Json::Null | Json::Arr(_) | Json::Obj(_) => None,
+    }
+}
+
+// ─────────────────────────── 消息 / 工具 → JSON ───────────────────────────
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn msg_json(m: &Msg) -> Json {
+    let mut items: Vec<(String, Json)> = vec![
+        ("role".to_string(), Json::str(role_str(m.role))),
+        ("content".to_string(), Json::str(m.text.clone())),
+    ];
+    // ⭐ 助手那一轮要调的工具 —— 必须带着，后面的 tool 结果要**指回它**
+    if !m.tool_calls.is_empty() {
+        items.push(("tool_calls".to_string(), Json::Arr(m.tool_calls.iter().map(call_json).collect())));
+    }
+    if let Some(id) = &m.tool_call_id {
+        items.push(("tool_call_id".to_string(), Json::str(id.clone())));
+    }
+    Json::Obj(items)
+}
+
+fn call_json(c: &ToolCall) -> Json {
+    Json::Obj(vec![
+        ("id".to_string(), Json::str(c.id.clone())),
+        ("type".to_string(), Json::str("function")),
+        (
+            "function".to_string(),
+            Json::Obj(vec![
+                ("name".to_string(), Json::str(c.name.clone())),
+                ("arguments".to_string(), Json::str(json::write(&Json::Obj(c.args.iter().map(|(k, v)| (k.clone(), value_json(v))).collect())))),
+            ]),
+        ),
+    ])
+}
+
+fn value_json(v: &Value) -> Json {
+    match v {
+        Value::Num(n) => Json::Num(*n),
+        Value::Str(s) => Json::str(s.clone()),
+        Value::Bool(b) => Json::Bool(*b),
+    }
+}
+
+fn tool_json(t: &ToolSpec) -> Json {
+    Json::Obj(vec![
+        ("type".to_string(), Json::str("function")),
+        (
+            "function".to_string(),
+            Json::Obj(vec![
+                ("name".to_string(), Json::str(t.name)),
+                ("description".to_string(), Json::str(t.desc)),
+                (
+                    "parameters".to_string(),
+                    Json::Obj(vec![
+                        ("type".to_string(), Json::str("object")),
+                        // ⚠️ TODO（下一步）：参数逐个声明还没搬过来 ——
+                        //    现在模型只靠 description 里的说明填参数。
+                        //    要做的话得**先给 `core::ToolSpec` 加字段**（⛔ 不在这儿塞）。
+                        ("properties".to_string(), Json::Obj(Vec::new())),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+// ─────────────────────────── 判据（不联网、不用密钥）───────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// 重放录制好的 SSE —— ⭐ 整个客户端**不联网**就能验。
+    #[derive(Default)]
+    struct Replay {
+        lines: Vec<String>,
+        seen_body: RefCell<String>,
+        seen_headers: RefCell<Vec<(String, String)>>,
+        fail: Option<String>,
+    }
+
+    impl Replay {
+        fn of(lines: &[&str]) -> Self {
+            Self { lines: lines.iter().map(|s| s.to_string()).collect(), ..Self::default() }
+        }
+    }
+
+    impl Transport for Replay {
+        fn post_sse(
+            &self,
+            _url: &str,
+            headers: &[(&str, String)],
+            body: &str,
+            on_line: &mut dyn FnMut(&str),
+        ) -> Result<(), String> {
+            *self.seen_body.borrow_mut() = body.to_string();
+            *self.seen_headers.borrow_mut() =
+                headers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            for l in &self.lines {
+                on_line(l);
+            }
+            match &self.fail {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn client(lines: &[&str]) -> LlmHttp<Replay> {
+        LlmHttp::new(Config::dashscope("qwen-plus"), Replay::of(lines), "sk-测试用的假钥匙")
+    }
+
+    /// 一段录制下来的流：先说半句、再**碎着**给一个工具调用。
+    fn recorded() -> Vec<&'static str> {
+        vec![
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"好嘞，"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"robot_walk","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"vx\":0.5,"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"seconds\":2}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "",
+            "data: [DONE]",
+        ]
+    }
+
+    #[test]
+    fn 碎着来的工具调用能拼回来() {
+        let mut c = client(&recorded());
+        let out = c.chat(&[Msg::user("往前走两步")], &[]).unwrap();
+
+        assert_eq!(out.text, "好嘞，");
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].id, "call_abc");
+        assert_eq!(out.calls[0].name, "robot_walk");
+        assert_eq!(out.calls[0].num("vx"), Some(0.5));
+        assert_eq!(out.calls[0].num("seconds"), Some(2.0));
+    }
+
+    #[test]
+    fn 一轮里两个工具_靠_index_分开() {
+        let lines = vec![
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"robot_stop","arguments":"{}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"robot_gesture","arguments":"{\"name\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"wave\"}"}}]}}]}"#,
+            "data: [DONE]",
+        ];
+        let mut c = client(&lines);
+        let out = c.chat(&[Msg::user("站好挥手")], &[]).unwrap();
+        assert_eq!(out.calls.len(), 2);
+        assert_eq!(out.calls[0].name, "robot_stop");
+        assert_eq!(out.calls[1].name, "robot_gesture");
+        assert_eq!(out.calls[1].text("name"), Some("wave"));
+    }
+
+    #[test]
+    fn 模型报错要变成_err_而不是空回答() {
+        let lines = vec![r#"data: {"error":{"message":"Invalid API-key provided."}}"#];
+        let mut c = client(&lines);
+        let err = c.chat(&[Msg::user("你好")], &[]).unwrap_err();
+        assert!(err.contains("Invalid API-key"), "实际：{err}");
+    }
+
+    #[test]
+    fn 坏行不会整趟崩掉() {
+        let lines = vec![
+            "data: {这行坏了",
+            r#"data: {"choices":[{"delta":{"content":"还在"}}]}"#,
+            "data: [DONE]",
+        ];
+        let mut c = client(&lines);
+        let out = c.chat(&[Msg::user("你好")], &[]).unwrap();
+        assert_eq!(out.text, "还在");
+    }
+
+    // ── 发出去的东西长什么样 ──
+
+    #[test]
+    fn 请求体是_openai_兼容的形状() {
+        let mut c = client(&["data: [DONE]"]);
+        c.chat(&[Msg::user("往前走两步")], brain_core::tools::TOOLS).unwrap();
+
+        let body: Json = json::parse(&c.transport.seen_body.borrow()).unwrap();
+        assert_eq!(body.get("model").and_then(Json::as_str), Some("qwen-plus"));
+        assert_eq!(body.get("stream").and_then(Json::as_bool), Some(true));
+        assert!(body.get("tools").and_then(Json::as_arr).is_some_and(|t| t.len() >= 5));
+        assert_eq!(
+            body.get("messages").and_then(Json::as_arr).and_then(|m| m.first()).and_then(|m| m.get("role")).and_then(Json::as_str),
+            Some("user")
+        );
+    }
+
+    #[test]
+    fn 工具结果要指回它那次调用() {
+        let msgs = vec![
+            Msg::user("往前走两步"),
+            Msg::assistant_calling("", vec![ToolCall { id: "call_abc".into(), name: "robot_walk".into(), args: vec![] }]),
+            Msg::tool_result("call_abc", "已下发"),
+        ];
+        let mut c = client(&["data: [DONE]"]);
+        c.chat(&msgs, &[]).unwrap();
+
+        let body: Json = json::parse(&c.transport.seen_body.borrow()).unwrap();
+        let sent = body.get("messages").and_then(Json::as_arr).unwrap();
+
+        // assistant 那条**必须**带着 tool_calls（否则协议上对不上号）
+        let asst = sent[1].get("tool_calls").and_then(Json::as_arr);
+        assert_eq!(asst.map(<[Json]>::len), Some(1), "assistant 丢了 tool_calls");
+
+        // tool 那条必须指回那个 id
+        assert_eq!(sent[2].get("tool_call_id").and_then(Json::as_str), Some("call_abc"));
+        assert_eq!(sent[2].get("role").and_then(Json::as_str), Some("tool"));
+    }
+
+    #[test]
+    fn 密钥不许出现在请求体里() {
+        let mut c = client(&["data: [DONE]"]);
+        c.chat(&[Msg::user("你好")], &[]).unwrap();
+        let body = c.transport.seen_body.borrow().clone();
+        assert!(!body.contains("sk-"), "⛔ 密钥漏进请求体了：{body}");
+    }
+
+    #[test]
+    fn debug_不许把密钥打出来() {
+        let c = client(&["data: [DONE]"]);
+        let text = format!("{c:?}");
+        assert!(!text.contains("sk-"), "⛔ Debug 把密钥打出来了：{text}");
+        assert!(text.contains("已隐去"));
+    }
+}

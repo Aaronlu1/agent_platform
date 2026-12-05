@@ -15,27 +15,45 @@ pub enum Role {
 }
 
 /// 对话里的一条消息。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// ⚠️ **后两个字段是实现逼出来的**（写 `device::llm_http` 时才发现）：
+/// OpenAI 兼容协议要求 —— 一条 `tool` 消息必须能**指回**它是哪一次调用的结果，
+/// 而那次调用必须出现在**前面某条 assistant 消息的 `tool_calls` 里**。
+/// 少了这一对，多工具的回合**对不上号**（模型会收到一条没头没尾的结果）。
+///
+/// ⭐ 注意：这是**对话的形状**，不是**协议的形状** —— 它不认识 JSON，
+/// 转成 JSON 仍然是 `device/` 的事。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Msg {
     pub role: Role,
     pub text: String,
+    /// 只有 `Role::Assistant` 用得上：这一轮它**要调的那些工具**。
+    pub tool_calls: Vec<ToolCall>,
+    /// 只有 `Role::Tool` 用得上：这条结果**对应哪一次**调用。
+    pub tool_call_id: Option<String>,
 }
 
 impl Msg {
-    fn new(role: Role, text: impl Into<String>) -> Self {
-        Self { role, text: text.into() }
+    fn base(role: Role, text: impl Into<String>) -> Self {
+        Self { role, text: text.into(), tool_calls: Vec::new(), tool_call_id: None }
     }
     pub fn system(text: impl Into<String>) -> Self {
-        Self::new(Role::System, text)
+        Self::base(Role::System, text)
     }
     pub fn user(text: impl Into<String>) -> Self {
-        Self::new(Role::User, text)
+        Self::base(Role::User, text)
     }
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self::new(Role::Assistant, text)
+        Self::base(Role::Assistant, text)
     }
-    pub fn tool(text: impl Into<String>) -> Self {
-        Self::new(Role::Tool, text)
+    /// ⭐ 助手那一轮**要调的那些工具** —— 必须和后面的
+    /// [`Msg::tool_result`] **成对**出现（见本结构体的注释）。
+    pub fn assistant_calling(text: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self { tool_calls: calls, ..Self::base(Role::Assistant, text) }
+    }
+    /// ⭐ 一次工具的结果，带着它对应的调用 id。
+    pub fn tool_result(call_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { tool_call_id: Some(call_id.into()), ..Self::base(Role::Tool, text) }
     }
 }
 

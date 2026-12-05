@@ -3,12 +3,17 @@
 //! | 模块 | 实现 | 是什么 |
 //! |---|---|---|
 //! | [`fake`] | [`brain_core::port::Llm`] + [`brain_core::port::Body`] | ⭐ 假大脑 / 假躯体 —— 让整条链路**脱机可测** |
+//! | [`json`] | —— | ⭐ **手写的最小 JSON**（⛔ 不引库，理由见那个文件） |
+//! | [`llm_http`] | [`brain_core::port::Llm`] | ⭐ 真 LLM 客户端（OpenAI 兼容 · 流式 · **传输借 curl**） |
 //!
-//! ⚠️ 真实现（LLM 客户端、小脑控制面）还没写 —— 见本目录的 `README.md`。
+//! ⚠️ 小脑那一侧（[`brain_core::port::Body`] 的真实现）还没写 —— 要等 `radxa_platform` 的动作层。
 //!
 //! ⛔ 这一层会出现 core 里**不许**出现的东西：JSON · HTTP · TLS · API Key · 串口。
 //!    它们全是"外部世界的事实"，属于实现。
 
 pub mod fake;
+pub mod json;
+pub mod llm_http;
 
 pub use fake::{FakeBody, FakeLlm};
+pub use llm_http::{Config, CurlTransport, LlmHttp};
