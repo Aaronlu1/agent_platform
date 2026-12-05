@@ -1,0 +1,13 @@
+[package]
+name = "brain-core"
+version = "0.1.0"
+edition = "2021"
+description = "纯逻辑：trait Llm · trait Body · 工具表 · 调度循环（⛔ 不认识网络、不认识硬件、不认识 JSON）"
+
+# ⚠️ 零依赖是【硬要求】，不是习惯（同 radxa_platform/core）：
+#    这一层要能在宿主机上 `cargo test` 跑完，不碰网络、不碰设备。
+#    一旦引了依赖，就可能在交叉编译时牵出 sysroot 的问题 —— 而大脑将来是要挪到板上的。
+#
+# ⭐ 推论：**core 里不出现 JSON**。工具参数在 core 里是 Value 枚举，
+#    JSON 的解析/生成是【实现层】的事（device/ 把 JSON 变成 Value 再交进来）。
+[dependencies]

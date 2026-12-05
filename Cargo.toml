@@ -1,0 +1,37 @@
+# agent_platform —— Cargo workspace
+#
+# ⭐ 本工程做的是【大脑】：听懂/看懂 → 想 → 指挥身体。
+#    「小脑」（50 Hz 控制循环）**不在这里** —— 它在 radxa_platform，本工程只跟它留一条接口。
+#
+# ⭐ **目录按 radxa_platform 的形状摆**（2026-12-05 用户定的），为的是**后续同步和移植**：
+#    同样是 ①逻辑 ②设备 ③应用 四层的分法，同样是"接口住在 core、实现住在 device"。
+#
+# 分层（对齐 radxa_platform/docs/软件分层-方案.md）：
+#    core/           ① 逻辑：trait Llm · trait Body · 提示词 · 工具表 · 调度循环
+#                      ⛔ **零依赖**（硬要求，见 core/Cargo.toml 的注释）
+#    device/         ② 实现：真 LLM 客户端 · 假大脑/假躯体（脱机跑用）
+#    services/agentd 应用：**把 core + device 组装成一个能跑的东西**
+#    （board/ · sim/ 这层**本工程暂时没有** —— 理由写在 README 的目录表里）
+#
+# ⚠️ **依赖方向**：services → core ← device
+#    **接口住在 core**（高层定义它需要的），device 去实现它。反过来就白分层了。
+#
+# ⚠️ 注意：`core/` 这个**目录**里的包名是 `brain-core` ——
+#    Rust 有个内建 crate 就叫 `core`，**不能重名**（会遮蔽掉）。
+#    （radxa_platform 也是这么办的：目录 core/、包名 robot-core）
+
+[workspace]
+resolver = "2"
+members = [
+    "core",                 # brain-core：纯逻辑 + 两个接口
+    "device",               # brain-device：实现 + 假实现
+    "services/agentd",      # ⭐ 大脑守护：把 core + device 组装起来
+]
+
+# ⚠️ 产物统一落在**根目录的 `target/`**（各成员不再有各自的 target/）。
+[profile.release]
+# 板子只有 2 GB 内存、SD 卡也小 —— 二进制越小越好（同 radxa_platform）
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

@@ -1,0 +1,171 @@
+//! 两个接口 + 它们在传的东西。
+//!
+//! ⚠️ 这个文件是 core 的**边界声明** —— 想加"外部世界"的依赖时，先问：
+//! 它是该变成一个 `trait`（那就在这里加），还是该变成一个实现（那在 `device/`）？
+
+// ─────────────────────────── 对话 ───────────────────────────
+
+/// 对话里一条消息的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// 对话里的一条消息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Msg {
+    pub role: Role,
+    pub text: String,
+}
+
+impl Msg {
+    fn new(role: Role, text: impl Into<String>) -> Self {
+        Self { role, text: text.into() }
+    }
+    pub fn system(text: impl Into<String>) -> Self {
+        Self::new(Role::System, text)
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::new(Role::User, text)
+    }
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self::new(Role::Assistant, text)
+    }
+    pub fn tool(text: impl Into<String>) -> Self {
+        Self::new(Role::Tool, text)
+    }
+}
+
+// ─────────────────────────── 工具调用 ───────────────────────────
+
+/// 一个工具参数的值。
+///
+/// ⛔ **故意只有这几种** —— core 里**不出现 JSON**。
+///    JSON 的解析 / 生成是**实现层**的事（`device/` 把 JSON 变成这几个类型再交进来）。
+///    ⭐ 这条让 core 的零依赖是真的，而不是靠"小心一点"。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Value::Num(v)
+    }
+}
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Value::Str(v.to_string())
+    }
+}
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Value::Bool(v)
+    }
+}
+
+/// 模型发起的一次工具调用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Vec<(String, Value)>,
+}
+
+impl ToolCall {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { id: String::new(), name: name.into(), args: Vec::new() }
+    }
+
+    /// 链式加一个参数。
+    pub fn arg(mut self, key: &str, value: impl Into<Value>) -> Self {
+        self.args.push((key.to_string(), value.into()));
+        self
+    }
+
+    /// 取一个数字参数。⚠️ 类型不对**当没有一样**（不猜、不转）。
+    pub fn num(&self, key: &str) -> Option<f64> {
+        self.args.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        })
+    }
+
+    /// 取一个字符串参数。⚠️ 同上。
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.args.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// 给模型看的工具说明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub desc: &'static str,
+}
+
+/// 模型一轮的产出：说的话 + 它要调的工具。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LlmOutcome {
+    pub text: String,
+    pub calls: Vec<ToolCall>,
+}
+
+// ─────────────────────────── 两个接口 ───────────────────────────
+
+/// ⭐ **接口①：一次对话补全。**
+///
+/// ⛔ 这是 core 唯一的"外部服务"边界 —— 换供应商 = 换一个实现，**core 一个字不改**。
+///
+/// ⚠️ 实现要**同步阻塞**（大脑本来就不在实时环里）。
+///    流式是**实现层怎么把字吐出来**的事，不影响这个签名 ——
+///    先按"一整轮"来，别把流式的复杂度漏进 core。
+pub trait Llm {
+    fn chat(&mut self, msgs: &[Msg], tools: &[ToolSpec]) -> Result<LlmOutcome, String>;
+}
+
+/// ⭐ **给小脑的意图** —— ⛔ **不是关节角**。
+///
+/// ⚠️ 这里所有的速度都是**归一化**的 `-1..1`；换算成米/秒是**小脑**的账。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Intent {
+    /// 切换运动模式（stand / walk / skate / gymnastics / peek …，白名单在 [`crate::tools::MODES`]）。
+    SetMode { name: String },
+    /// 以给定速度走一段时间后停下。
+    Walk { vx: f64, vy: f64, wtheta: f64, seconds: f64 },
+    /// 用双臂和头做一个拟人动作。
+    Gesture { name: String },
+    /// 立即停下，原地站立。
+    Stop,
+    /// ⛔ 急停：立刻卸力。**这条路永远不许被挡**（安全门也不挡它）。
+    Estop,
+}
+
+/// 小脑报上来的状态（**只读回读**）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BodyState {
+    /// 当前运动模式的**实际**名字。
+    /// ⚠️ 是"实际上在什么模式"，不是"我们要它去什么模式" —— 差一个字就是两回事。
+    pub mode: String,
+    pub battery_v: f64,
+}
+
+/// ⭐ **接口②：对小脑的控制面。**
+///
+/// 形状照着 radxa_platform `docs/控制层-方案.md` §4 那条边界来
+/// （`/state` 读状态 · `/cmd` 下指令），但**这里只定形状，不含传输**。
+///
+/// ⚠️ 实现**必须能拒绝**：不合法就 `Err`，⛔ 不许"静默改成合法值"。
+///    症状是"模型以为它走了，其实没走" —— 属于最误导的那一类。
+pub trait Body {
+    fn state(&self) -> BodyState;
+    fn command(&mut self, intent: &Intent) -> Result<(), String>;
+}

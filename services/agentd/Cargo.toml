@@ -1,0 +1,11 @@
+[package]
+name = "agentd"
+version = "0.1.0"
+edition = "2021"
+description = "大脑守护：把 core + device 组装成一个能跑的东西"
+
+# ⚠️ 依赖方向：services → core ← device。
+#    本层只做【组装】，⛔ 不写逻辑（逻辑在 core）、⛔ 不写实现（实现在 device）。
+[dependencies]
+brain-core = { path = "../../core" }
+brain-device = { path = "../../device" }

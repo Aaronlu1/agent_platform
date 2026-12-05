@@ -1,0 +1,10 @@
+[package]
+name = "brain-device"
+version = "0.1.0"
+edition = "2021"
+description = "实现 core 的接口：真 LLM 客户端 · 假大脑/假躯体（脱机跑用）"
+
+# ⚠️ 依赖方向：device → core（**不能反过来**）。
+#    core 定义了它需要什么接口，device 去实现 —— 这是依赖倒置。
+[dependencies]
+brain-core = { path = "../core" }
