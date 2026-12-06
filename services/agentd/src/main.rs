@@ -22,13 +22,29 @@ mod http;
 mod server;
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use brain_core::port::{Body, Llm};
+use brain_core::port::{Body, Llm, Notebook};
 use brain_core::prompt::Persona;
-use brain_device::{CurlTransport, FakeBody, FakeLlm, LlmHttp};
+use brain_device::{CurlTransport, FakeBody, FakeLlm, FileNotebook, LlmHttp};
 
 use crate::app::App;
+
+/// 笔记本存哪儿。
+///
+/// ⚠️ 默认放在**用户数据目录**（⛔ **不是仓库里**）——
+///    它是**要长期留着的用户数据**，不该跟着 git 走。
+///    也可以 `NOTES_PATH=…` 盖掉（换机器、上板都要用得上）。
+fn notes_path() -> PathBuf {
+    if let Ok(p) = std::env::var("NOTES_PATH") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p.trim());
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".local/share/xiaoxiaobai/notes.json")
+}
 
 /// 服务要干什么。
 enum Mode {
@@ -46,6 +62,7 @@ fn run() -> i32 {
     // ── 解析参数（⛔ 不引 clap —— 就这么几个）──
     let mut cmd: Option<String> = None;
     let mut live = false;
+    let mut no_notes = false;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8090;
 
@@ -53,6 +70,8 @@ fn run() -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--live" => live = true,
+            // ⚠️ 排障用：怀疑记忆那块在捣乱时把它摘掉
+            "--no-notes" => no_notes = true,
             "--host" => {
                 i += 1;
                 match args.get(i) {
@@ -94,11 +113,40 @@ fn run() -> i32 {
     let persona = Persona::default();
     let body = FakeBody::new();
 
+    // ⭐ 笔记本（长期记忆 + 知识库）—— `chat` / `serve` 都接上，⛔ 只有 demo 不接。
+    // ⚠️ `--no-notes` 是**排障用的**（怀疑记忆这块在捣乱时把它摘掉）。
+    //    ⛔ 它**不是**"读不到就悄悄退化" —— 那会把用户的记忆丢掉而没人发现。
+    if no_notes {
+        println!("⚠️ --no-notes：这次不接笔记本，记东西会明确回「没配」\n");
+        return if live {
+            match LlmHttp::from_env(CurlTransport::default()) {
+                Ok(llm) => run_app(Arc::new(App::without_notebook(persona, llm, body)), mode),
+                Err(why) => {
+                    eprintln!("⛔ 起不了真模型：{why}");
+                    2
+                }
+            }
+        } else {
+            run_app(Arc::new(App::without_notebook(persona, FakeLlm::echo(), body)), mode)
+        };
+    }
+
+    let path = notes_path();
+    let notebook = match FileNotebook::open(&path) {
+        Ok(n) => n,
+        Err(why) => {
+            eprintln!("⛔ 打不开笔记本：{why}");
+            return 2;
+        }
+    };
+    let (m, d) = notebook.stats();
+    println!("笔记本 {}（记忆 {m} 条 · 知识库 {d} 篇）", path.display());
+
     if live {
         match LlmHttp::from_env(CurlTransport::default()) {
             Ok(llm) => {
                 println!("⭐ 用真模型：{} @ {}\n", llm.config().model, llm.config().base_url);
-                run_app(Arc::new(App::new(persona, llm, body)), mode)
+                run_app(Arc::new(App::new(persona, llm, body, notebook)), mode)
             }
             Err(why) => {
                 eprintln!("⛔ 起不了真模型：{why}");
@@ -108,15 +156,16 @@ fn run() -> i32 {
         }
     } else {
         println!("（假大脑模式 —— 加 --live 才用真模型）\n");
-        run_app(Arc::new(App::new(persona, FakeLlm::echo(), body)), mode)
+        run_app(Arc::new(App::new(persona, FakeLlm::echo(), body, notebook)), mode)
     }
 }
 
 /// ⭐ 两种前端共用一个 `App` —— 于是"网页能聊"和"终端能聊"是**同一份大脑**。
-fn run_app<L, B>(app: Arc<App<L, B>>, mode: Mode) -> i32
+fn run_app<L, B, N>(app: Arc<App<L, B, N>>, mode: Mode) -> i32
 where
     L: Llm + Send + Sync + 'static,
     B: Body + Send + Sync + 'static,
+    N: Notebook + Send + Sync + 'static,
 {
     match mode {
         Mode::Serve { host, port } => match server::serve(app, &host, port) {
@@ -131,10 +180,11 @@ where
 }
 
 /// 终端对话。⚠️ 和网页**共用同一个 `App`** —— 所以历史/提示词是一套。
-fn cli_chat<L, B>(app: &App<L, B>) -> i32
+fn cli_chat<L, B, N>(app: &App<L, B, N>) -> i32
 where
     L: Llm + Send + Sync + 'static,
     B: Body + Send + Sync + 'static,
+    N: Notebook + Send + Sync + 'static,
 {
     println!("终端对话（打 exit 或 Ctrl-D 结束）");
 
@@ -197,6 +247,8 @@ fn help() -> i32 {
          ⚠️ 不给 --live 就是假大脑（回声），只用来验管道，⛔ 不是智能。\n\
          ⭐ --live 的密钥只从环境变量读（默认 DASHSCOPE_API_KEY）；\n\
          \x20   端点/模型也能盖：LLM_BASE_URL / LLM_MODEL\n\
+         ⭐ 笔记本（记忆 + 知识库）默认在 ~/.local/share/xiaoxiaobai/notes.json；\n\
+         \x20   NOTES_PATH=… 可以换地方；--no-notes 摘掉它（排障用）\n\
          ⛔ 服务没有 HTTPS、没有登录 —— 默认只听 127.0.0.1，别往公网放。"
     );
     0

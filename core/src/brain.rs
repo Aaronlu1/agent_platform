@@ -3,13 +3,18 @@
 //! ⭐ 这是"**想**"的那一半。它**不认识**大模型是谁、身体是什么 ——
 //!    全靠 [`crate::port::Llm`] 和 [`crate::port::Body`] 两个接口。
 
-use crate::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Role, ToolSpec};
+use crate::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Notebook, NoNotebook, Role, ToolSpec};
 use crate::tools::{self, Action};
 
 /// 一轮里最多让模型调几次工具。
 ///
 /// ⚠️ 必须有上限：模型可以一直要工具，**没有上限就是死循环**。
 pub const MAX_ROUNDS: usize = 4;
+
+/// 一次 `recall` 最多回几条。
+///
+/// ⚠️ 要有上限：全塞回去会把提示词撑爆（而且塞太多反而干扰判断）。
+pub const RECALL_K: usize = 4;
 
 /// 一轮做完了，发生了什么 —— 给人看、也给判据断言。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -28,22 +33,53 @@ pub struct TurnReport {
 }
 
 /// 大脑：一个调度循环 + 对话历史。
-pub struct Brain<L: Llm, B: Body> {
+///
+/// ⭐ 三个接口：**会思考的**（[`Llm`]）· **能动身体的**（[`Body`]）· **能记事的**（[`Notebook`]）。
+///    最后一个有**默认类型**（[`NoNotebook`]），所以只要不记事，`Brain<L, B>` 这种写法照样成立。
+pub struct Brain<L: Llm, B: Body, N: Notebook = NoNotebook> {
     llm: L,
     body: B,
+    notebook: N,
     msgs: Vec<Msg>,
     tools: Vec<ToolSpec>,
     max_rounds: usize,
 }
 
-impl<L: Llm, B: Body> Brain<L, B> {
+impl<L: Llm, B: Body> Brain<L, B, NoNotebook> {
+    /// ⭐ **不记事**的那个（默认）。
+    ///
+    /// ⚠️ 为什么 `new` 只挂在这一个具体类型上（而不是做成泛型 + 默认类型参数）：
+    ///    🧪 **Rust 的默认类型参数不参与推断** ——
+    ///    写成泛型的话 `Brain::new(llm, body, "…")` 会因为"N 是谁"而歧义，
+    ///    于是每个调用点都得手写 `Brain::<_, _, NoNotebook>::new`。不难看死。
+    ///    ⇒ 挂在具体类型上，`Brain::new(…)` 就能推出来；
+    ///      要记事再 `.with_notebook(nb)`（它会**换掉类型**）。
     pub fn new(llm: L, body: B, system: impl Into<String>) -> Self {
         Self {
             llm,
             body,
+            notebook: NoNotebook,
             msgs: vec![Msg::system(system)],
             tools: tools::TOOLS.to_vec(),
             max_rounds: MAX_ROUNDS,
+        }
+    }
+}
+
+impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
+    /// ⭐ 换一个笔记本（要落盘的那种）—— ⚠️ **这会改变类型**（`Brain<L,B,NoNotebook>` → `Brain<L,B,N>`）。
+    ///
+    /// ⚠️ 必须**显式**给 —— ⛔ 不静默拿一个默认的。
+    ///    不给的话 [`NoNotebook`] 会在**用的时候**明确报"没配"，
+    ///    ⛔ 而不是假装记下了。
+    pub fn with_notebook<N2: Notebook>(self, notebook: N2) -> Brain<L, B, N2> {
+        Brain {
+            llm: self.llm,
+            body: self.body,
+            notebook,
+            msgs: self.msgs,
+            tools: self.tools,
+            max_rounds: self.max_rounds,
         }
     }
 
@@ -69,6 +105,16 @@ impl<L: Llm, B: Body> Brain<L, B> {
     /// 大模型那一头（只读）—— 判据要用它断言"**提示词真的送出去了**"。
     pub fn llm(&self) -> &L {
         &self.llm
+    }
+
+    /// 笔记本（只读）—— 组装提示词时要把记忆带进去。
+    pub fn notebook(&self) -> &N {
+        &self.notebook
+    }
+
+    /// 笔记本（可写）—— 换实现、直接记东西用。
+    pub fn notebook_mut(&mut self) -> &mut N {
+        &mut self.notebook
     }
 
     /// 当前这一整份对话（只读）。
@@ -163,6 +209,39 @@ impl<L: Llm, B: Body> Brain<L, B> {
                             format!("小脑拒绝了：{why}")
                         }
                     },
+
+                    // ④ 记一条
+                    Ok(Action::Remember) => {
+                        let text = call.text("text").unwrap_or("").to_string();
+                        match self.notebook.remember(&text) {
+                            Ok(()) => format!("记下了：{text}"),
+                            Err(why) => {
+                                report.refused.push(format!("{}：{why}", call.name));
+                                format!("没记下来：{why}")
+                            }
+                        }
+                    }
+
+                    // ⑤ 查
+                    Ok(Action::Recall) => {
+                        let q = call.text("query").unwrap_or("").to_string();
+                        match self.notebook.find(&q, RECALL_K) {
+                            // ⭐ **查不到就明说查不到** —— 这句是回给模型的，
+                            //    说清楚才不至于让它凭印象编一个
+                            Ok(hits) if hits.is_empty() => {
+                                format!("没查到和「{q}」相关的（记忆和知识库里都没有）")
+                            }
+                            Ok(hits) => hits
+                                .iter()
+                                .map(|n| format!("[{}] {}", n.source.label(), n.text))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            Err(why) => {
+                                report.refused.push(format!("{}：{why}", call.name));
+                                format!("查不了：{why}")
+                            }
+                        }
+                    }
                 };
                 self.msgs.push(Msg::tool_result(&call.id, back));
             }

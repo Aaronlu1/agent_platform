@@ -119,6 +119,29 @@ pub const TOOLS: &[ToolSpec] = &[
         desc: "急停：立刻卸力。只在明确要求或明显危险时用。",
         params: &[],
     },
+    // ── 笔记本（⛔ 不动身体）──
+    ToolSpec {
+        name: "memory_save",
+        desc: "把一条**关于用户的长期信息**记下来（名字、喜好、习惯、约定、重要日期）。\
+               一次一条，简短（不超过 30 字左右）。⛔ 不要拿它记流水账或闲聊内容。",
+        params: &[Param {
+            name: "text",
+            desc: "要记住的那一句",
+            kind: ParamKind::Text,
+            required: true,
+        }],
+    },
+    ToolSpec {
+        name: "recall",
+        desc: "在**长期记忆**和**知识库**里查找。用户问起以前说过、聊过、存过的事时用。\
+               查不到就如实说没查到 —— ⛔ 不要凭印象编一个。",
+        params: &[Param {
+            name: "query",
+            desc: "要找的事的关键词（简短、具体）",
+            kind: ParamKind::Text,
+            required: true,
+        }],
+    },
 ];
 
 /// 按名字找工具。
@@ -136,7 +159,7 @@ pub fn moves_body(name: &str) -> bool {
         //    （"关掉身体控制"是"别自己乱动"，不是"连停都不许停"。）
         "robot_estop" => false,
         "robot_set_mode" | "robot_walk" | "robot_gesture" | "robot_stop" => true,
-        // 只读的：不算
+        // 只读的、记笔记的：都不算
         _ => false,
     }
 }
@@ -160,8 +183,12 @@ pub fn enabled(can_move: bool) -> Vec<ToolSpec> {
 pub enum Action {
     /// 要动身体 —— 产生一个意图。
     Move(Intent),
-    /// 只读 —— 不动身体，回一段话给模型。
+    /// 只读机器人状态 —— 不动身体，回一段话给模型。
     ReadStatus,
+    /// 记一条关于用户的长期事实（⛔ 不动身体）。
+    Remember,
+    /// 查记忆 / 知识库（⛔ 不动身体）。
+    Recall,
 }
 
 /// ⭐ **安全门**：工具调用 → 去处。不合法就 `Err`。
@@ -200,6 +227,10 @@ pub fn action_of(call: &ToolCall) -> Result<Action, String> {
         // ⛔ 安全出口：**没有任何前置条件**
         "robot_estop" => Ok(Action::Move(Intent::Estop)),
 
+        // ── 笔记本（不动身体）──
+        "memory_save" => Ok(Action::Remember),
+        "recall" => Ok(Action::Recall),
+
         // 表里有、但这里没接 —— 说明有人加了工具忘了改这儿
         other => Err(format!("工具「{other}」还没接上（加了工具忘了改 action_of？）")),
     }
@@ -228,6 +259,8 @@ mod tests {
                 // ⚠️ 取下界：区间是闭的，所以它一定合法
                 ParamKind::Num { min, .. } => Value::Num(min),
                 ParamKind::Pick(list) => Value::Str(list[0].to_string()),
+                // ⚠️ 自由文本：非空就行
+                ParamKind::Text => Value::Str("测试用的".to_string()),
             };
             c = c.arg(p.name, v);
         }
@@ -273,6 +306,8 @@ mod tests {
                 let bad: Value = match p.kind {
                     ParamKind::Num { max, .. } => Value::Num(max + 1.0), // 上界之外
                     ParamKind::Pick(_) => Value::Str("绝对不存在的值".to_string()),
+                    // ⚠️ 自由文本的"坏值"是**空串**（`check` 就该把它拒掉）
+                    ParamKind::Text => Value::Str("   ".to_string()),
                 };
                 let mut c = valid_call(spec);
                 for pair in c.args.iter_mut() {

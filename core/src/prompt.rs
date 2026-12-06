@@ -19,7 +19,7 @@
 //! | [`Persona::can_move`] | **用户**（"让它能动"） | 关掉时提示词里**一个字都不提身体** |
 //! | `tools` 空不空 | **模型支不支持工具调用** | 空的时候也**不提**（提了它也没法调） |
 
-use crate::port::{BodyState, ToolSpec};
+use crate::port::{BodyState, Note, NoteSource, ToolSpec};
 
 /// 人格设定 —— ⭐ 这里是**唯一**该出现"性格"的地方。
 #[derive(Debug, Clone)]
@@ -44,8 +44,8 @@ impl Default for Persona {
 
 /// 组装这一轮的 system 提示词。
 ///
-/// ⚠️ **每轮都重新组装** —— 因为机器人状态（模式 / 电量）是会变的。
-pub fn system_prompt(persona: &Persona, state: &BodyState, tools: &[ToolSpec]) -> String {
+/// ⚠️ **每轮都重新组装** —— 因为机器人状态（模式 / 电量）和记忆都会变。
+pub fn system_prompt(persona: &Persona, state: &BodyState, tools: &[ToolSpec], memories: &[Note]) -> String {
     let mut lines: Vec<String> = Vec::new();
 
     let text = persona.text.trim();
@@ -61,6 +61,20 @@ pub fn system_prompt(persona: &Persona, state: &BodyState, tools: &[ToolSpec]) -
         "\n[机器人当前状态] 运动模式：{mode}；电池 {:.2} V",
         state.battery_v
     ));
+
+    // ── ⭐ 关于用户的记忆 ──
+    // ⚠️ 空的时候**整段不出现** —— ⛔ 不写"你有 0 条记忆"（那只会占地方）
+    let known: Vec<&str> = memories
+        .iter()
+        .filter(|m| m.source == NoteSource::Memory && !m.text.trim().is_empty())
+        .map(|m| m.text.trim())
+        .collect();
+    if !known.is_empty() {
+        lines.push("\n[关于用户的记忆]（你以前记下来的。⛔ 别整段复述，聊到相关的事时自然地用）".to_string());
+        for k in known {
+            lines.push(format!("- {k}"));
+        }
+    }
 
     // ── 能不能动身体 ──
     let body_on = persona.can_move && !tools.is_empty();
@@ -93,7 +107,7 @@ mod tests {
     #[test]
     fn 名字和人格都进去了() {
         let p = Persona::default();
-        let text = system_prompt(&p, &state(), TOOLS);
+        let text = system_prompt(&p, &state(), TOOLS, &[]);
         assert!(text.contains("小小白"), "没有名字：{text}");
         assert!(text.contains("爱聊天"), "没有人格：{text}");
     }
@@ -101,7 +115,7 @@ mod tests {
     #[test]
     fn 状态进去了_而且说的是实际模式() {
         let p = Persona::default();
-        let text = system_prompt(&p, &state(), TOOLS);
+        let text = system_prompt(&p, &state(), TOOLS, &[]);
         assert!(text.contains("stand"), "没有模式：{text}");
         assert!(text.contains("7.42"), "没有电量：{text}");
     }
@@ -110,13 +124,13 @@ mod tests {
     fn 模式不知道时如实说不知道() {
         let p = Persona::default();
         let s = BodyState { mode: String::new(), battery_v: 0.0 };
-        assert!(system_prompt(&p, &s, TOOLS).contains("不知道"));
+        assert!(system_prompt(&p, &s, TOOLS, &[]).contains("不知道"));
     }
 
     #[test]
     fn 关掉动身体之后_一个字都不提身体() {
         let p = Persona { can_move: false, ..Persona::default() };
-        let text = system_prompt(&p, &state(), TOOLS);
+        let text = system_prompt(&p, &state(), TOOLS, &[]);
         assert!(text.contains("不要说自己能走动"), "应该明说做不到：{text}");
         assert!(!text.contains("[可用工具]"), "⛔ 关掉了还列工具：{text}");
         assert!(!text.contains("robot_walk"), "⛔ 关掉了还提工具名：{text}");
@@ -127,15 +141,42 @@ mod tests {
         // ⭐ 模型不支持 function calling（tools 被清空）时，
         //    提示词不能还写着"你可以调工具" —— 那样它会开始编
         let p = Persona::default();
-        let text = system_prompt(&p, &state(), &[]);
+        let text = system_prompt(&p, &state(), &[], &[]);
         assert!(text.contains("只能聊天"), "应该明说只能聊天：{text}");
         assert!(!text.contains("[可用工具]"));
     }
 
     #[test]
+    fn 记忆会进提示词() {
+        let mem = vec![
+            Note { text: "用户叫小明".to_string(), source: NoteSource::Memory, score: 0.0 },
+            Note { text: "一篇知识库文档".to_string(), source: NoteSource::Knowledge, score: 0.0 },
+        ];
+        let text = system_prompt(&Persona::default(), &state(), TOOLS, &mem);
+
+        assert!(text.contains("[关于用户的记忆]"), "记忆那一段没出来：{text}");
+        assert!(text.contains("用户叫小明"));
+        // ⭐ 知识库的**不常驻** —— 它是按需检索的（`recall`），塞进提示词只会占地方
+        assert!(!text.contains("一篇知识库文档"), "⛔ 知识库不该常驻在提示词里");
+    }
+
+    #[test]
+    fn 没有记忆时整段不出现() {
+        let text = system_prompt(&Persona::default(), &state(), TOOLS, &[]);
+        assert!(!text.contains("[关于用户的记忆]"), "空的时候不该出现这一段");
+    }
+
+    #[test]
+    fn 空白的记忆不算数() {
+        let mem = vec![Note { text: "   ".to_string(), source: NoteSource::Memory, score: 0.0 }];
+        let text = system_prompt(&Persona::default(), &state(), TOOLS, &mem);
+        assert!(!text.contains("[关于用户的记忆]"), "只有空白记忆时也不该出现这一段");
+    }
+
+    #[test]
     fn 开了工具就把名字列出来() {
         let p = Persona::default();
-        let text = system_prompt(&p, &state(), TOOLS);
+        let text = system_prompt(&p, &state(), TOOLS, &[]);
         assert!(text.contains("robot_walk"), "没列工具名：{text}");
         assert!(text.contains("robot_estop"), "没列工具名：{text}");
     }

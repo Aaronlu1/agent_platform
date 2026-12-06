@@ -6,16 +6,19 @@
 //! | [`json`] | —— | ⭐ **手写的最小 JSON**（⛔ 不引库，理由见那个文件） |
 //! | [`b64`] | —— | ⭐ **手写的最小 base64** —— 发图片要编、收 TTS 音频要解 |
 //! | [`llm_http`] | [`brain_core::port::Llm`] | ⭐ 真 LLM 客户端（OpenAI 兼容 · 流式 · **传输借 curl**） |
+//! | [`notes`] | [`brain_core::port::Notebook`] | ⭐ **落盘的笔记本**（长期记忆 + 知识库） |
 //!
 //! ⚠️ 小脑那一侧（[`brain_core::port::Body`] 的真实现）还没写 —— 要等 `radxa_platform` 的动作层。
 //!
-//! ⛔ 这一层会出现 core 里**不许**出现的东西：JSON · HTTP · TLS · API Key · 串口。
+//! ⛔ 这一层会出现 core 里**不许**出现的东西：JSON · HTTP · TLS · API Key · 串口 · **文件**。
 //!    它们全是"外部世界的事实"，属于实现。
 
 pub mod b64;
 pub mod fake;
 pub mod json;
 pub mod llm_http;
+pub mod notes;
 
 pub use fake::{FakeBody, FakeLlm};
 pub use llm_http::{Config, CurlTransport, LlmHttp};
+pub use notes::FileNotebook;

@@ -12,7 +12,7 @@
 
 use std::sync::Mutex;
 
-use brain_core::port::{Body, Intent, Llm, Role, ToolSpec};
+use brain_core::port::{Body, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec};
 use brain_core::prompt::{system_prompt, Persona};
 use brain_core::{tools, Brain, TurnReport};
 use brain_device::json::{self, Json};
@@ -22,24 +22,51 @@ use crate::http::{form_get, html_escape, Request, Response};
 /// 页面上最多显示多少条历史（`Brain` 自己留着全部，这里只是别把页面撑爆）。
 const SHOW_LAST: usize = 40;
 
-struct State<L: Llm, B: Body> {
-    brain: Brain<L, B>,
+struct State<L: Llm, B: Body, N: Notebook> {
+    brain: Brain<L, B, N>,
     /// 上一轮的意图 / 被拒 —— 摆出来给人看（"它到底动没动"）。
     last: Option<TurnReport>,
 }
 
-pub struct App<L: Llm, B: Body> {
+/// ⭐ 第三个类型参数是**笔记本**（长期记忆 + 知识库），默认 [`NoNotebook`] ——
+/// 于是"不需要记事"的那些用法（判据、演示）不用管它。
+///
+/// ⚠️ **不给 `N: Default` 约束** —— 因为真正要用的那个（`FileNotebook`）没有 `Default`
+/// （它有**路径**，⛔ 不该有个"默认路径"这种悄悄生效的东西）。
+pub struct App<L: Llm, B: Body, N: Notebook = NoNotebook> {
     persona: Persona,
     tools: Vec<ToolSpec>,
-    state: Mutex<State<L, B>>,
+    state: Mutex<State<L, B, N>>,
 }
 
-impl<L: Llm, B: Body> App<L, B> {
-    pub fn new(persona: Persona, llm: L, body: B) -> Self {
-        let tools = tools::enabled(persona.can_move);
-        let prompt = system_prompt(&persona, &body.state(), &tools);
-        let brain = Brain::new(llm, body, prompt).with_tools(tools.clone());
-        Self { persona, tools, state: Mutex::new(State { brain, last: None }) }
+impl<L: Llm, B: Body> App<L, B, NoNotebook> {
+    /// ⭐ **记不了事**的那个（演示 / 判据用）。
+    ///
+    /// ⚠️ 挂在具体类型上是为了**能推断**（同 `Brain::new` 那条注释：
+    ///    Rust 的默认类型参数不参与推断）。
+    ///    这时记事会**明确回"没配笔记本"**，⛔ 而不是假装记下了。
+    pub fn without_notebook(persona: Persona, llm: L, body: B) -> Self {
+        build_app(persona, llm, body, NoNotebook)
+    }
+}
+
+impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
+    /// ⭐ `notebook` 必须**显式给** —— ⛔ 不静默拿一个默认的。
+    pub fn new(persona: Persona, llm: L, body: B, notebook: N) -> Self {
+        build_app(persona, llm, body, notebook)
+    }
+
+    /// ⭐ 拿记忆（组装提示词要用）。
+    ///
+    /// ⚠️ 读不到**不该让整轮失败**，但 ⛔ **也不许悄悄当"没有记忆"** —— 所以说出来。
+    fn memories_or_warn(&self, brain: &Brain<L, B, N>) -> Vec<Note> {
+        match brain.notebook().memories() {
+            Ok(m) => m,
+            Err(why) => {
+                eprintln!("⚠️ 读不了记忆：{why}（这一轮先不带记忆）");
+                Vec::new()
+            }
+        }
     }
 
     /// ⭐ 说一句，走完一整轮。
@@ -48,7 +75,9 @@ impl<L: Llm, B: Body> App<L, B> {
     ///    提示词里那句话**必须跟着变**，否则模型看到的是开机那一刻的样子。
     pub fn say(&self, text: &str) -> Result<TurnReport, String> {
         let mut st = self.state.lock().map_err(|_| "内部锁坏了".to_string())?;
-        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools);
+        // ⭐ 每轮都取一次记忆 —— 上一轮刚记下的那条，这一轮就该带上
+        let memories = self.memories_or_warn(&st.brain);
+        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools, &memories);
         st.brain.refresh_system(prompt);
         let report = st.brain.turn(text)?;
         st.last = Some(report.clone());
@@ -58,11 +87,18 @@ impl<L: Llm, B: Body> App<L, B> {
     /// 现在的 system 提示词（给人看的那一页）。
     pub fn prompt_text(&self) -> String {
         let Ok(st) = self.state.lock() else { return "（内部锁坏了）".to_string() };
-        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools);
+        let memories = self.memories_or_warn(&st.brain);
+        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools, &memories);
         format!(
-            "{prompt}\n\n——\n模型看到的工具表（{} 个）：\n{}",
+            "{prompt}\n\n——\n模型看到的工具表（{} 个）：\n{}\n\n——\n记忆（{} 条，都在上面那段里）：\n{}",
             self.tools.len(),
-            self.tools.iter().map(|t| format!("  {} —— {}", t.name, t.desc)).collect::<Vec<_>>().join("\n")
+            self.tools.iter().map(|t| format!("  {} —— {}", t.name, t.desc)).collect::<Vec<_>>().join("\n"),
+            memories.len(),
+            if memories.is_empty() {
+                "  （还没有 —— 跟它说点什么，让它用 memory_save 记下来）".to_string()
+            } else {
+                memories.iter().map(|m| format!("  - {}", m.text)).collect::<Vec<_>>().join("\n")
+            }
         )
     }
 
@@ -175,6 +211,14 @@ impl<L: Llm, B: Body> App<L, B> {
     }
 }
 
+/// 组装（两个入口共用这几行）。
+fn build_app<L: Llm, B: Body, N: Notebook>(persona: Persona, llm: L, body: B, notebook: N) -> App<L, B, N> {
+    let tools = tools::enabled(persona.can_move);
+    let prompt = system_prompt(&persona, &body.state(), &tools, &[]);
+    let brain = Brain::new(llm, body, prompt).with_tools(tools.clone()).with_notebook(notebook);
+    App { persona, tools, state: Mutex::new(State { brain, last: None }) }
+}
+
 /// 把意图说成人话 —— ⛔ 意图是给机器的，页面上要说人话。
 pub fn intent_text(i: &Intent) -> String {
     match i {
@@ -233,7 +277,7 @@ mod tests {
     use brain_device::{FakeBody, FakeLlm};
 
     fn app() -> App<FakeLlm, FakeBody> {
-        App::new(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new())
+        App::without_notebook(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new())
     }
 
     fn get(path: &str) -> Request {
@@ -302,7 +346,7 @@ mod tests {
 
     #[test]
     fn 上一轮下发了什么要摆出来() {
-        let a = App::new(
+        let a = App::without_notebook(
             Persona::default(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
@@ -313,7 +357,7 @@ mod tests {
 
     #[test]
     fn 被拒的也要摆出来() {
-        let a = App::new(
+        let a = App::without_notebook(
             Persona::default(),
             FakeLlm::calls("robot_fly", vec![]),
             FakeBody::new(),
@@ -324,7 +368,7 @@ mod tests {
 
     #[test]
     fn json_接口能进能出() {
-        let a = App::new(
+        let a = App::without_notebook(
             Persona::default(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),

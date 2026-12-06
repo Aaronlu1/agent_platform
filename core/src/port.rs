@@ -137,15 +137,19 @@ pub struct Param {
     pub required: bool,
 }
 
-/// 参数能长什么样。⛔ **故意只有这两种** —— 和 [`Value`] 一一对得上。
+/// 参数能长什么样。⛔ **故意就这几种** —— 和 [`Value`] 一一对得上。
 ///
-/// ⚠️ 真需要"没有区间的数字"时**再加** —— ⛔ 不预先摆一个用不上的变体。
+/// ⚠️ 这一档是**加工具时逼出来的**（🧪 加 `memory_save` 才发现）：
+///    它的 `text` 既没有白名单、也没有区间 —— ⛔ 而"自由文本"不是"不用校验"，
+///    **空串必须拒**（存一条空的记忆没有任何意义）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParamKind {
     /// 数字，**带区间**（归一化速度 `-1..1` · 时长 `0.5..10` 都是这种）。
     Num { min: f64, max: f64 },
     /// 只能取白名单里的一个 —— 对应 JSON Schema 的 `enum`。
     Pick(&'static [&'static str]),
+    /// **自由文本**（⚖️ 没有白名单也没有区间，但⛔ 不许是空的）。
+    Text,
 }
 
 impl ParamKind {
@@ -153,7 +157,7 @@ impl ParamKind {
     pub fn type_name(&self) -> &'static str {
         match self {
             ParamKind::Num { .. } => "数字",
-            ParamKind::Pick(_) => "字符串",
+            ParamKind::Pick(_) | ParamKind::Text => "字符串",
         }
     }
 }
@@ -209,6 +213,12 @@ fn check_param(p: &Param, v: &Value) -> Result<(), String> {
         (ParamKind::Pick(list), Value::Str(s)) => {
             if !list.contains(&s.as_str()) {
                 return Err(format!("不认识的 {}「{s}」，只能是 {}", p.name, list.join(" / ")));
+            }
+        }
+        // ⚠️ 自由文本也**不是不校验** —— 空的要拒（存一条空记忆没有意义）
+        (ParamKind::Text, Value::Str(s)) => {
+            if s.trim().is_empty() {
+                return Err(format!("{} 是空的", p.name));
             }
         }
         (kind, got) => {
@@ -275,6 +285,77 @@ pub struct BodyState {
     /// ⚠️ 是"实际上在什么模式"，不是"我们要它去什么模式" —— 差一个字就是两回事。
     pub mode: String,
     pub battery_v: f64,
+}
+
+/// 一条查到的东西。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub text: String,
+    pub source: NoteSource,
+    /// BM25 的分（⚠️ 只用来排序/展示，⛔ 别拿它当"有多相关"的绝对判断）。
+    pub score: f64,
+}
+
+/// 这条是从哪儿来的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteSource {
+    /// **长期记忆** —— 关于用户本人的事。
+    Memory,
+    /// **知识库** —— 资料。
+    Knowledge,
+}
+
+impl NoteSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            NoteSource::Memory => "记忆",
+            NoteSource::Knowledge => "知识库",
+        }
+    }
+}
+
+/// ⭐ **接口③：笔记本**（长期记忆 + 知识库）。
+///
+/// ⚠️ 它和 [`Body`] 是**两回事**：`Body` 是"**动身体**"，这个是"**记东西 / 查资料**"。
+/// ⛔ 别把它塞进 `Body` —— 那会让假躯体也得学会记事。
+///
+/// ⚠️ 和 [`Llm`] 的区别：`Llm` 是"外面那个会思考的"，这个是"**我们自己的**笔记本"。
+///    所以它**不是**外部服务，是**我们存东西的地方** —— 实现住在 `device`（要落盘）。
+pub trait Notebook {
+    /// 记一条关于用户的长期事实。
+    fn remember(&mut self, text: &str) -> Result<(), String>;
+
+    /// **全部**记忆 —— 提示词要把它们带进去。
+    ///
+    /// ⚠️ 返回 `Result` 是有意的：读不到就**如实报**，让调用方决定
+    ///    （注入提示词这一趟，读不到顶多少几条；但⛔ 不许悄悄当"没有记忆"）。
+    fn memories(&self) -> Result<Vec<Note>, String>;
+
+    /// 查（记忆 + 知识库一起查）。
+    fn find(&mut self, query: &str, k: usize) -> Result<Vec<Note>, String>;
+}
+
+/// ⭐ **没配笔记本时的占位**。
+///
+/// ⚠️ 为什么要它：给 [`Notebook`] 一个**默认类型参数**，
+///    于是 `Brain<L, B>` 这种两个参数的写法不用全改一遍
+///    （`Brain<L, B, N = NoNotebook>`）。
+///
+/// ⛔⛔ **它不静默成功** —— 每条都**明确说"没配"**。
+///    静默成功会让模型以为记下了，而实际上一个字都没存。
+#[derive(Debug, Default)]
+pub struct NoNotebook;
+
+impl Notebook for NoNotebook {
+    fn remember(&mut self, _text: &str) -> Result<(), String> {
+        Err("没配笔记本 —— 记不下来".to_string())
+    }
+    fn memories(&self) -> Result<Vec<Note>, String> {
+        Ok(Vec::new())
+    }
+    fn find(&mut self, _query: &str, _k: usize) -> Result<Vec<Note>, String> {
+        Err("没配笔记本 —— 查不了".to_string())
+    }
 }
 
 /// ⭐ **接口②：对小脑的控制面。**

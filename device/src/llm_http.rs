@@ -597,6 +597,12 @@ fn param_json(p: &brain_core::port::Param) -> Json {
             items.push(("type".to_string(), Json::str("string")));
             items.push(("enum".to_string(), Json::Arr(list.iter().map(|s| Json::str(*s)).collect())));
         }
+        // ⚠️ 自由文本**照样要声明**（不给 `type` 的话有些模型会瞎猜参数形状）；
+        //    而 `minLength: 1` 和 `check` 里"空的要拒"**对上**。
+        brain_core::port::ParamKind::Text => {
+            items.push(("type".to_string(), Json::str("string")));
+            items.push(("minLength".to_string(), Json::Num(1.0)));
+        }
     }
     Json::Obj(items)
 }

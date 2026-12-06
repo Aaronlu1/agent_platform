@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::port::{Body, Llm};
+use brain_core::port::{Body, Llm, Notebook};
 
 use crate::app::App;
 use crate::http::{parse_request, render, Response};
@@ -25,10 +25,11 @@ use crate::http::{parse_request, render, Response};
 const MAX_BODY: usize = 256 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub fn serve<L, B>(app: Arc<App<L, B>>, host: &str, port: u16) -> Result<(), String>
+pub fn serve<L, B, N>(app: Arc<App<L, B, N>>, host: &str, port: u16) -> Result<(), String>
 where
     L: Llm + Send + Sync + 'static,
     B: Body + Send + Sync + 'static,
+    N: Notebook + Send + Sync + 'static,
 {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("起不了服务（{addr}）：{e}"))?;
@@ -50,10 +51,11 @@ where
     Ok(())
 }
 
-fn handle_conn<L, B>(app: &App<L, B>, mut stream: TcpStream) -> std::io::Result<()>
+fn handle_conn<L, B, N>(app: &App<L, B, N>, mut stream: TcpStream) -> std::io::Result<()>
 where
     L: Llm + Send + Sync + 'static,
     B: Body + Send + Sync + 'static,
+    N: Notebook + Send + Sync + 'static,
 {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));

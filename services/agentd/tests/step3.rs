@@ -19,7 +19,7 @@ use brain_device::{FakeBody, FakeLlm};
 fn build(persona: &Persona) -> Brain<FakeLlm, FakeBody> {
     let body = FakeBody::new();
     let tools: Vec<ToolSpec> = tools::enabled(persona.can_move);
-    let prompt = system_prompt(persona, &body.state(), &tools);
+    let prompt = system_prompt(persona, &body.state(), &tools, &[]);
     Brain::new(FakeLlm::say("你好呀。"), body, prompt).with_tools(tools)
 }
 
@@ -79,7 +79,7 @@ fn 真正下发的意图带着提示词里承诺的能力() {
     let persona = Persona::default();
     let body = FakeBody::new();
     let t = tools::enabled(true);
-    let prompt = system_prompt(&persona, &body.state(), &t);
+    let prompt = system_prompt(&persona, &body.state(), &t, &[]);
 
     let llm = FakeLlm::calls(
         "robot_walk",

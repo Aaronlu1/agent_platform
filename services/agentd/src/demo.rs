@@ -14,10 +14,13 @@ use brain_device::{FakeBody, FakeLlm};
 use crate::app::intent_text;
 
 /// 组装一个脑子。⭐ 真实现只改这一行的第一个参数。
+///
+/// ⚠️ 演示**不接笔记本**（`&[]` / `NoNotebook`）—— 于是记东西那两条工具
+///    会**明确回"没配笔记本"**，而不是假装记下了。
 fn new_brain(llm: FakeLlm, persona: &Persona) -> Brain<FakeLlm, FakeBody> {
     let body = FakeBody::new();
     let tools: Vec<ToolSpec> = tools::enabled(persona.can_move);
-    let prompt = system_prompt(persona, &body.state(), &tools);
+    let prompt = system_prompt(persona, &body.state(), &tools, &[]);
     Brain::new(llm, body, prompt).with_tools(tools)
 }
 
@@ -81,7 +84,7 @@ fn show_prompt(title: &str, persona: &Persona) {
     println!("── 提示词：{title} ─────────────────────────");
     let body = FakeBody::new();
     let tools = tools::enabled(persona.can_move);
-    println!("{}\n", system_prompt(persona, &body.state(), &tools));
+    println!("{}\n", system_prompt(persona, &body.state(), &tools, &[]));
 }
 
 fn scenario(title: &str, said: &str, persona: &Persona, llm: FakeLlm) {
