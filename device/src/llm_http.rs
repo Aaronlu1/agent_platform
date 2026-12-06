@@ -223,6 +223,46 @@ fn env_or_none(name: &str) -> Option<String> {
     }
 }
 
+/// ⛔ **把响应里的预签名 URL 抹掉再打印。**
+///
+/// ## 为什么这不是"过度小心"
+///
+/// 🧪 2026-12-06 实测：TTS 回来的是这么一个东西 ——
+///
+/// ```text
+/// "url":"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/…/xxx.wav\
+///         ?Expires=…&OSSAccessKeyId=…&Signature=…"
+/// ```
+///
+/// ⚠️ 那个 URL **本身就是凭据**：谁拿到它，谁就能下那个文件（在过期之前）。
+/// ⛔ 打进终端、贴进聊天、存进日志 —— 每一样都是泄露。
+///
+/// ⭐ 所以**打印响应体走过这里**：只把查询串换掉，路径留着
+///    （路径能看出"是哪个桶、哪个文件"，那部分不是秘密）。
+///
+/// ⚠️ 这是**粗粒度**的：它把所有 `http(s)://…?…` 的查询串都抹了。
+///    宁可多抹一点，也不要漏掉一个签名。
+pub fn redact(text: &str) -> String {
+    const MARK: &str = "?<查询串已隐去：里面有签名，那是凭据>";
+    let mut out = String::with_capacity(text.len() + 16);
+    for line in text.lines() {
+        let url_at = line.find("https://").or_else(|| line.find("http://"));
+        match url_at.and_then(|u| line[u..].find('?').map(|q| u + q)) {
+            Some(q) => {
+                let tail = &line[q + 1..];
+                // 查询串到引号（JSON 里）或行尾为止
+                let end = tail.find('"').unwrap_or(tail.len());
+                out.push_str(&line[..q]);
+                out.push_str(MARK);
+                out.push_str(&tail[end..]);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
 // ─────────────────────────── 客户端 ───────────────────────────
 
 /// 真客户端。⭐ `Debug` 是手写的 —— **不许把 key 打出来**。
@@ -649,6 +689,33 @@ mod tests {
         assert_eq!(out.calls[0].name, "robot_stop");
         assert_eq!(out.calls[1].name, "robot_gesture");
         assert_eq!(out.calls[1].text("name"), Some("wave"));
+    }
+
+    #[test]
+    fn 预签名_url_里的签名必须被抹掉() {
+        // ⭐ 安全判据：那个 URL 本身就是凭据（谁拿到谁能下文件）
+        let raw = r#"{"output":{"audio":{"url":"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/prod/qwen3-tts/x.wav?Expires=1796604994&OSSAccessKeyId=LTAI5tGzqbGcEmE58bXX&Signature=abc%2Fdef%3D","expires_at":1}}}"#;
+        let safe = redact(raw);
+
+        assert!(!safe.contains("Signature"), "⛔ 签名漏出去了：{safe}");
+        assert!(!safe.contains("OSSAccessKeyId"), "⛔ AccessKeyId 漏出去了");
+        assert!(!safe.contains("Expires="), "⛔ 过期参数也一起抹掉");
+        // ⭐ 路径留着 —— 它能看出"哪个桶、哪个文件"，那不是秘密
+        assert!(safe.contains("dashscope-result-bj.oss-cn-beijing.aliyuncs.com/prod/qwen3-tts/x.wav"));
+        // 结构没被破坏（后面还有 JSON）
+        assert!(safe.contains("\"expires_at\":1"));
+    }
+
+    #[test]
+    fn 没有查询串的_url_原样留着() {
+        let raw = r#"{"url":"https://example.com/a.png","note":"x"}"#;
+        assert_eq!(redact(raw).trim(), raw);
+    }
+
+    #[test]
+    fn 抹签名不动中文和普通文本() {
+        let raw = "它说：往前走两步\n{\"a\":1}";
+        assert_eq!(redact(raw).trim(), raw);
     }
 
     #[test]

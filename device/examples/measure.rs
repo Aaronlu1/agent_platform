@@ -39,10 +39,61 @@ use brain_device::{CurlTransport, LlmHttp};
 /// 响应体最多留这么多（够看清是什么，⛔ 不把一坨音频打进终端）。
 const SNIPPET_MAX: usize = 700;
 
-/// 1×1 的 GIF。
-/// ⚠️ **用之前会自检**（解码 + 看魔数）—— 手抄错一个字符的话，
-///    症状会是"模型说看不到图"，而**没人会怀疑到那串 base64 头上**。
-const TINY_GIF_B64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+/// 内置的测试图：一张 **16×16 的 PNG**。
+///
+/// ⚠️⚠️ **为什么不是 1×1** —— 🧪 2026-12-06 实测教训：
+/// 一开始用的是 1×1 的 GIF，模型回的是
+///
+/// > `The image length and width do not meet the model restrictions.`
+/// > `[height:1 or width:1 must be larger than 10]`
+///
+/// ⭐ 那**不是"传法不对"，是"测试图不对"** —— 而它长得**特别像**前者。
+/// ⇒ 所以下面那张图用之前会**自检（含尺寸）**，尺寸不够就直接说"是图的问题"。
+const TEST_IMAGE_B64: &str = "\
+iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAABlklEQVR42hXRURVEIQhFUSMYgQhGMAIRiGCEE8EIRiACEYhABCLMG7/ZrMt1jMEcyGAN9kAHNjgDBnfwBj6IQQ5q0IMxJnMikzXZE53Y5EyY3Mmb+CQmOalJzw8IUxBhCVtQwYQjIFzhCS6EkEIJLR9YzIUs1mIvdGGLs2BxF2/hi1jkoha9PrCZG9mszd7oxjZnw+Zu3sY3sclNbXp/QJmKKEvZiiqmHAXlKk9xJZRUSmn9gDENMZaxDTXMOAbGNZ7hRhhplNH2gcM8yGEd9kEPdjgHDvfwDn6IQx7q0OcD/wK/Sr4jv9hfkG/1N/x/Fx44BCQU9Pc94zIvclmXfdGLXc79j9/Lu/glLnmpS98PPOZDHuuxH/qwx3n/5ffxHv6IRz7q0e8DznTEWc521DHn+D/KdZ7jTjjplNP+gWAGEqxgBxpYcOIf/AYv8CCCDCro+EAyE0lWshNNLDn5P/MmL/Ekkkwq6fxAMQspVrELLaw49S/lFq/wIoosquj6QDMbaVazG22sOf2v8Dav8SaabKrp5geIAnAQC3NfwAAAAABJRU5ErkJggg==";
+
+/// 从 PNG 的 IHDR 里读尺寸（⚠️ 只认 PNG）。
+///
+/// ⭐ 为什么要读它：见 [`TEST_IMAGE_B64`] 那段 —— **"图太小"和"传法不对"长得一模一样**，
+///    判据得盯住这一点，不然下次还会被绕进去。
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
+}
+
+/// 认图（看魔数，⛔ 不看扩展名 —— 扩展名会撒谎）。
+fn sniff_mime(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// 要送进模型的那张图 → `(mime, base64)`。
+///
+/// ⭐ 默认用内置那张 16×16；也可以 `MEASURE_IMAGE=/path/to/照片.jpg` 用真照片试
+///    （⚠️ 真照片才是终局 —— 内置那张只够验"这条路通不通"）。
+fn test_image() -> Result<(String, String), String> {
+    match std::env::var("MEASURE_IMAGE") {
+        Ok(p) if !p.trim().is_empty() => {
+            let p = p.trim();
+            let bytes = std::fs::read(p).map_err(|e| format!("读不了 {p}：{e}"))?;
+            let mime = sniff_mime(&bytes).ok_or_else(|| format!("认不出 {p} 是什么图（只认 PNG / JPEG / GIF）"))?;
+            println!("   用的图：{p}（{} 字节 · {mime}）", bytes.len());
+            Ok((mime.to_string(), b64::encode(&bytes)))
+        }
+        _ => Ok(("image/png".to_string(), TEST_IMAGE_B64.to_string())),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,6 +220,17 @@ impl Probe {
         self.body.contains("model_not_found")
     }
 
+    /// ⚠️⭐ 模型**嫌图不合规**（🧪 实测过的形状）。
+    ///
+    /// ⛔⛔ 这一支的结论和"传法不对"**正好相反**：
+    ///    它抱怨图 ⇒ **说明它把图收下了、解析过了** ⇒ **传法是对的**。
+    ///    只是图本身不合格（太小、格式不对…）。
+    fn blames_the_image(&self) -> bool {
+        self.body.contains("do not meet the model restrictions")
+            || self.body.contains("must be larger than")
+            || (self.body.contains("image") && self.body.contains("invalid"))
+    }
+
     fn looks_like_audio(&self) -> bool {
         self.body.contains("\"audio\"") || self.body.contains("\"data\"") || self.body.contains("base64")
     }
@@ -197,15 +259,57 @@ impl Probe {
         if self.looks_like_audio() && !self.is_no_quota() {
             s.push_str("   ⭐ 响应里像是**音频**（出现了 audio/data/base64）\n");
         }
-        let body = self.body.trim();
+        // ⛔ 打印前先抹签名 —— 预签名 URL **本身就是凭据**（见 `llm_http::redact`）
+        let body = brain_device::llm_http::redact(self.body.trim());
+        let body = body.trim();
         if !body.is_empty() {
-            s.push_str(&format!("   原样回来的前 {SNIPPET_MAX} 字节：\n"));
+            s.push_str(&format!("   原样回来的前 {SNIPPET_MAX} 字节（⚠️ 预签名 URL 已抹）：\n"));
             for line in body.lines().take(6) {
                 s.push_str(&format!("     {}\n", truncate(line, 300)));
             }
         }
         s
     }
+}
+
+/// 从原生形状的响应里取出音频 URL。
+fn extract_audio_url(body: &str) -> Option<String> {
+    let v = brain_device::json::parse(body).ok()?;
+    v.get("output")?.get("audio")?.get("url")?.as_str().map(str::to_string)
+}
+
+/// ⭐ **第三跳**：把音频从**预签名 URL** 下下来。
+///
+/// ⛔ 不走 `Transport`：它是 **GET**（那个 trait 只有 POST），
+///    而且**不需要鉴权**（预签名 URL 自带签名）。
+/// ⚠️ 但那个 URL **本身是凭据** ⇒ 所以也**不进 argv**，走 curl 配置（0600、用完即删）。
+///
+/// ⭐ 这一跳是量出来的意外收获：本来以为 TTS 直接吐字节，
+///    实测它只给了个 **URL** —— 于是拼装式又多了一跳。
+fn download(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = std::env::temp_dir().join(format!("agp-dl-{}.conf", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+    f.write_all(format!("silent\nshow-error\nmax-time = 60\nurl = \"{url}\"\n").as_bytes())
+        .map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    drop(f);
+
+    let out = std::process::Command::new("curl").arg("--config").arg(&path).output();
+    let _ = std::fs::remove_file(&path);
+
+    let out = out.map_err(|e| format!("起不了 curl：{e}"))?;
+    if !out.status.success() {
+        return Err(format!("下载失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -258,26 +362,49 @@ impl Verdict {
 // ─────────────────────────── ① 图片输入 ───────────────────────────
 
 fn measure_image(ctx: &Ctx) -> Verdict {
-    println!("═══ ① omni 走 HTTP 带图片 ═══");
+    const TITLE: &str = "① 图片输入（HTTP）";
+    println!("═══ {TITLE} ═══");
 
-    // ⚠️ 先自检那张内置图 —— 抄错一个字符的话，
-    //    症状会是"模型说看不到图"，而没人会怀疑到那串 base64 头上。
-    match b64::decode(TINY_GIF_B64) {
-        Ok(bytes) if bytes.starts_with(b"GIF8") => {}
-        Ok(bytes) => {
-            println!("   ⛔ 内置图片不对劲（长度 {}，头 {:?}）—— 先修它再量", bytes.len(), &bytes[..4.min(bytes.len())]);
-            let mut v = Verdict::new("① 图片输入（HTTP）");
-            v.notes.push("⛔ 内置那张图坏了 —— 先修它，不然量出来的失败说明不了任何事".into());
+    // ⚠️ 先自检那张图（解码 + 魔数 + **尺寸**）——
+    //    🧪 "图太小"和"传法不对"长得**一模一样**，不先排掉它，结论就会被带偏。
+    let (mime, img_b64) = match test_image() {
+        Ok(v) => v,
+        Err(why) => {
+            let mut v = Verdict::new(TITLE);
+            v.notes.push(format!("⛔ {why}"));
             return v;
         }
+    };
+    match b64::decode(&img_b64) {
+        Ok(bytes) => match png_size(&bytes) {
+            Some((w, h)) if w >= 10 && h >= 10 => {
+                println!("   用的图：{w}×{h} · {mime} · {} 字节\n", bytes.len());
+            }
+            Some((w, h)) => {
+                let mut v = Verdict::new(TITLE);
+                v.notes.push(format!(
+                    "⛔ 测试图太小（{w}×{h}，模型要求 >10）—— 换一张；\
+                     ⚠️ 它回的那个错**看起来像传法不对**，所以先排掉图的问题"
+                ));
+                return v;
+            }
+            None => {
+                // 不是 PNG（用户给了照片）—— 尺寸读不了，但魔数认得出就够了
+                if sniff_mime(&bytes).is_none() {
+                    let mut v = Verdict::new(TITLE);
+                    v.notes.push("⛔ 那张图既不是 PNG/JPEG/GIF —— 先换一张".into());
+                    return v;
+                }
+                println!("   用的图：{mime} · {} 字节（非 PNG，尺寸读不了）\n", bytes.len());
+            }
+        },
         Err(why) => {
-            println!("   ⛔ 内置图片解不开：{why}");
-            let mut v = Verdict::new("① 图片输入（HTTP）");
-            v.notes.push(format!("⛔ 内置图片解不开：{why}"));
+            let mut v = Verdict::new(TITLE);
+            v.notes.push(format!("⛔ 图解不开：{why}"));
             return v;
         }
     }
-    let data_uri = format!("data:image/gif;base64,{TINY_GIF_B64}");
+    let data_uri = format!("data:{mime};base64,{img_b64}");
     let path = "/chat/completions";
 
     // 对照组：不带图。⭐ 没有它，后面两条失败就说明不了任何事
@@ -302,18 +429,62 @@ fn measure_image(ctx: &Ctx) -> Verdict {
     let b = ctx.post("B · content 数组 + image_url 直接是字符串", &ctx.url(path), &body_b);
     println!("{}", b.render());
 
-    let mut v = Verdict::new("① 图片输入（HTTP）");
-    v.got = [&control, &a, &b].iter().any(|p| p.err.is_none());
+    // C · 同 A，但**关掉 thinking** ——
+    //     🧪 上一轮带图那两条花了 **16–18 秒**（对照组只要 1.3 秒），
+    //     因为模型在 `reasoning_content` 里长篇思考。
+    //     ⭐ 这可能是**最大的一个延时杠杆**，值得单独试一次。
+    let body_c = format!(
+        r#"{{"model":"qwen3.8-omni-flash","max_tokens":32,"enable_thinking":false,"messages":[{{"role":"user","content":[{{"type":"text","text":"这是什么？"}},{{"type":"image_url","image_url":{{"url":"{data_uri}"}}}}]}}]}}"#
+    );
+    let c = ctx.post("C · 同 A 但 enable_thinking:false（试关掉思考）", &ctx.url(path), &body_c);
+    println!("{}", c.render());
 
-    if !v.got {
-        if control.is_no_quota() {
-            v.notes.push("⚠️ 连**对照组**都没额度 ⇒ 图片那两条的失败**说明不了**传法对错".into());
+    let probes = [&control, &a, &b, &c];
+    let mut v = Verdict::new(TITLE);
+
+    // ⚠️ **必须把"带图的那几条"和"对照组"分开看** ——
+    //    对照组通了只能说明"模型本身能用"，⛔ **一点都没说图片行不行**。
+    //    （上一版这里用 `find(第一条通的)`，于是永远先报对照组 —— 正好把最关键的区分丢了。）
+    let with_image: Vec<&str> =
+        [&a, &b, &c].iter().filter(|p| p.err.is_none()).map(|p| p.label).collect();
+
+    if !with_image.is_empty() {
+        v.got = true;
+        v.notes.push(format!("⭐⭐ **图片这条路通了** —— {} 条成功：", with_image.len()));
+        for w in &with_image {
+            v.notes.push(format!("     · {w}"));
         }
-        if a.is_no_such_model() || b.is_no_such_model() {
+        // ⚠️ 顺便把**耗时**点出来 —— 🧪 带图那几条 16~18 秒（模型在 thinking），
+        //    这个数对"机器人看东西"是决定性的。C 那条就是试关掉 thinking 的。
+        if let Some(slow) = [&a, &b, &c].iter().filter(|p| p.err.is_none()).max_by_key(|p| p.elapsed_ms) {
+            if slow.elapsed_ms > 5000 {
+                v.notes.push(format!(
+                    "⚠️ 而且**很慢**：最慢那条 {} ms —— 模型在 thinking（响应里有 `reasoning_content`）",
+                    slow.elapsed_ms
+                ));
+            }
+        }
+        if let Some(fast) = [&c].iter().find(|p| p.err.is_none()) {
+            let best = [&a].iter().find(|p| p.err.is_none()).map(|p| p.elapsed_ms).unwrap_or(0);
+            v.notes.push(format!(
+                "   ⭐ C（关掉 thinking）{} ms · A（不关）{} ms —— **这个差就是 thinking 的账**",
+                fast.elapsed_ms, best
+            ));
+        }
+    } else if let Some(hit) = [&a, &b, &c].iter().find(|p| p.blames_the_image()) {
+        // ⭐⭐ 模型**嫌图不合规** ⇒ 说明它**把图收下了、解析过了** ⇒ **传法是对的**。
+        //     ⛔ 这和"传法不对"是**相反**的结论，别混。
+        v.got = true;
+        v.notes.push(format!("⭐ **传法被接受了**（{}）—— 模型嫌的是**图**，不是嫌传法", hit.label));
+    } else {
+        if control.err.is_none() {
+            v.notes.push("⚠️ **对照组通了、带图的那几条没通** ⇒ 模型没问题，问题出在**图片这条路上**".into());
+        } else if control.is_no_quota() {
+            v.notes.push("⚠️ 连**对照组**都没额度 ⇒ 图片那几条的失败**说明不了**传法对错".into());
+        }
+        if probes.iter().any(|p| p.is_no_such_model()) {
             v.notes.push("⚠️ 出现 model_not_found ⇒ 模型名不对".into());
         }
-    } else {
-        v.notes.push("⭐ 有传法通了 —— 看上面哪一条的 err 是空的".into());
     }
     v
 }
@@ -332,15 +503,26 @@ fn measure_tts(ctx: &Ctx) -> Verdict {
     );
     println!("{}", a.render());
 
-    // B · 走 chat/completions，要 audio 模态
-    let b = ctx.post(
-        "B · POST /chat/completions + modalities:[audio]（OpenAI 音频输出形状）",
+    // B1 · 走 chat/completions，要 audio 模态，**voice 放顶层**
+    //      （🧪 上一轮 B2 报「The voice property is required」⇒ 它认这个形状，只是位置不对）
+    let b1 = ctx.post(
+        "B1 · chat/completions + modalities:[audio] + **顶层 voice**",
+        &ctx.url("/chat/completions"),
+        &format!(
+            r#"{{"model":"{model}","modalities":["audio"],"voice":"Cherry","messages":[{{"role":"user","content":"你好，我是小小白。"}}]}}"#
+        ),
+    );
+    println!("{}", b1.render());
+
+    // B2 · 同一个形状，但 voice 嵌在 audio 里（🧪 上一轮报"voice 必填"的就是它）
+    let b2 = ctx.post(
+        "B2 · chat/completions + modalities:[audio] + audio.voice（上一轮报「voice 必填」的那条）",
         &ctx.url("/chat/completions"),
         &format!(
             r#"{{"model":"{model}","modalities":["audio"],"audio":{{"voice":"Cherry","format":"wav"}},"messages":[{{"role":"user","content":"你好，我是小小白。"}}]}}"#
         ),
     );
-    println!("{}", b.render());
+    println!("{}", b2.render());
 
     // C · DashScope 原生那条路的形状
     let c = ctx.post(
@@ -358,31 +540,29 @@ fn measure_tts(ctx: &Ctx) -> Verdict {
     );
     println!("{}", d.render());
 
-    let probes = [&a, &b, &c, &d];
+    let probes = [&a, &b1, &b2, &c, &d];
     let mut v = Verdict::new("② TTS（HTTP）");
-    v.got = probes.iter().any(|p| p.err.is_none());
 
     // ⭐⭐ **没额度也能出的那条结论**：404 的候选可以直接划掉。
     //     🧪 2026-12-06 实测：`/audio/speech` 回 404 ⇒ TTS **不走** OpenAI 那个端点。
     let ruled_out: Vec<&str> = probes.iter().filter(|p| p.endpoint_missing()).map(|p| p.label).collect();
     if !ruled_out.is_empty() {
-        v.got = true; // ⭐ 有结论就是量到了
-        v.notes.push("⭐ **已经能划掉的**（404，端点根本不存在，不用等额度）：".into());
+        v.got = true;
+        v.notes.push("⭐ **已经能划掉的**（404，端点根本不存在）：".into());
         for r in ruled_out {
             v.notes.push(format!("     · {r}"));
         }
-        v.notes.push("   ⇒ ⭐ TTS **不是**走 OpenAI 的 /audio/speech —— 剩下要验的是另外两条".into());
     }
 
-    if !v.got {
-        if probes.iter().any(|p| p.is_no_quota()) {
-            v.notes.push("⚠️ 全是 Unpurchased ⇒ **形状对不对还没轮到验**".into());
-        }
-    } else if let Some(hit) = probes.iter().find(|p| p.err.is_none()) {
-        v.notes.push(format!("⭐ 通的是：{}", hit.label));
+    if let Some(hit) = probes.iter().find(|p| p.err.is_none()) {
+        v.got = true;
+        v.notes.push(format!("⭐⭐ **通了**：{}", hit.label));
         if hit.looks_like_audio() {
-            v.notes.push("⭐ 而且响应里像是有音频字节 —— 用 device::b64::decode 解出来就是 wav".into());
+            v.notes.push("   ⭐ 响应里有音频 —— ⚠️ 但见 `extract_audio_url`：".into());
+            v.notes.push("   🧪 它给的是个**预签名 URL**，⛔ 不是内联 base64 ⇒ **还要一跳去下载**".into());
         }
+    } else if probes.iter().any(|p| p.is_no_quota()) {
+        v.notes.push("⚠️ 还有 Unpurchased ⇒ 那几条的形状对不对**还没轮到验**".into());
     }
     v
 }
@@ -448,7 +628,10 @@ fn measure_latency(ctx: &Ctx) -> Verdict {
     println!("   ⭐ 但拼装这一半给出的是**上界** —— 它够快的话，realtime 那套复杂度就不必上。\n");
 
     let mut v = Verdict::new("③ 拼装式端到端延时（上界）");
-    let mut first_hop: Option<(u128, u128)> = None; // (首字, 整句)
+    let mut hop1_first: Option<u128> = None;
+    let mut hop1_total: Option<u128> = None;
+    let mut hop2: Option<u128> = None;
+    let mut hop3: Option<u128> = None;
 
     // ── 第一跳：模型出文本（走我们自己的客户端，流式 —— 所以能看**首字**）──
     let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "qwen3.8-flash".to_string());
@@ -469,7 +652,8 @@ fn measure_latency(ctx: &Ctx) -> Verdict {
             println!("      （它说：{}）\n", truncate(out.text.trim(), 60));
             v.numbers.push((format!("第一跳 · {model} 首字（体感用这个）"), first));
             v.numbers.push((format!("第一跳 · {model} 整句"), total));
-            first_hop = Some((first, total));
+            hop1_first = Some(first);
+            hop1_total = Some(total);
         }
         Err(why) => {
             if why.contains("Unpurchased") {
@@ -480,29 +664,58 @@ fn measure_latency(ctx: &Ctx) -> Verdict {
         }
     }
 
-    // ── 第二跳：TTS 出声 ──
-    let mut tts_ms: Option<u128> = None;
-    if first_hop.is_some() {
+    // ── 第二跳：TTS 生成 ──
+    // ⭐ 走 ② 里**已验证能通**的原生形状。
+    // ⛔ 上一版这里写死了 `/audio/speech` —— 而那条早被证伪（404），
+    //    于是整个 ③ 白跑一趟。**把探针的结论接回来，别让两条用例各说各话。**
+    let mut audio_url: Option<String> = None;
+    if hop1_first.is_some() {
         let b = ctx.post(
-            "第二跳 · TTS 出声（整段）",
-            &ctx.url("/audio/speech"),
-            r#"{"model":"qwen3-tts-flash","input":"你好，我是小小白，一个会走路的桌面机器人。","voice":"Cherry","response_format":"wav"}"#,
+            "第二跳 · TTS 生成（原生形状）",
+            &ctx.native_url("/services/aigc/multimodal-generation/generation"),
+            r#"{"model":"qwen3-tts-flash","input":{"text":"你好，我是小小白，一个会走路的桌面机器人。","voice":"Cherry"}}"#,
         );
         println!("{}", b.render());
-        if b.err.is_some() {
-            v.notes.push("⚠️ 第二跳没过 —— ⭐ 等 ② 把 TTS 端点验通了再量这一半".into());
+        if b.err.is_none() {
+            v.numbers.push(("第二跳 · TTS 生成（出 URL）".to_string(), b.elapsed_ms));
+            hop2 = Some(b.elapsed_ms);
+            audio_url = extract_audio_url(&b.body);
+            if audio_url.is_none() {
+                v.notes.push("⚠️ TTS 通了，但**没从响应里找到音频 URL** —— 形状可能又变了".into());
+            }
         } else {
-            v.numbers.push(("第二跳 · TTS 出声（整段）".to_string(), b.elapsed_ms));
-            tts_ms = Some(b.elapsed_ms);
+            v.notes.push("⚠️ 第二跳没过 —— ⭐ 看 ② 的结果确认 TTS 该走哪条".into());
         }
     }
 
-    // ⭐ 只有**两跳都成了**才算真量到；合计由这里明确指定（⛔ 不是把上面几个数一锅加）
-    if let (Some((first, total)), Some(tts)) = (first_hop, tts_ms) {
+    // ── 第三跳：把音频下下来 ──
+    // ⭐ 这一跳是**量出来的意外收获**：本来以为 TTS 直接吐字节，
+    //    实测它只给一个预签名 URL —— 于是拼装式**又多了一跳**。
+    if let Some(u) = &audio_url {
+        let started = Instant::now();
+        match download(u) {
+            Ok(bytes) => {
+                let ms = started.elapsed().as_millis();
+                let head = &bytes[..4.min(bytes.len())];
+                println!("   第三跳 · 下载音频：{ms} ms · {} 字节", bytes.len());
+                println!("      头 4 字节 {head:?}（WAV 应该是 b\"RIFF\"）\n");
+                v.numbers.push(("第三跳 · 下载音频".to_string(), ms));
+                hop3 = Some(ms);
+            }
+            Err(why) => v.notes.push(format!("⛔ 第三跳失败：{why}")),
+        }
+    }
+
+    // ⭐ 只有**三跳都成了**才算真量到；合计由这里明确指定（⛔ 不是把上面几个数一锅加）
+    if let (Some(first), Some(total), Some(g), Some(dl)) = (hop1_first, hop1_total, hop2, hop3) {
         v.got = true;
-        v.headline = Some(("体感端到端（第一跳首字 + 第二跳整段）".to_string(), first + tts));
-        v.notes.push(format!("（另一个上界：第一跳整句 {total} + TTS {tts} = {} ms）", total + tts));
+        v.headline = Some(("体感端到端（首字 + TTS 生成 + 下载）".to_string(), first + g + dl));
+        v.notes.push(format!(
+            "（另一个口径：整句 {total} + TTS {g} + 下载 {dl} = {} ms）",
+            total + g + dl
+        ));
         v.notes.push("⭐ 拿这个数去跟 `omni-realtime` 全包比 —— 比它快就没必要上 WebSocket 那套".into());
+        v.notes.push("⚠️ 而且这还是**没有播放**的账：真出声还要加一层播放缓冲".into());
     }
 
     v
