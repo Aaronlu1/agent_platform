@@ -355,6 +355,21 @@ pub trait Notebook {
     /// 记一条关于用户的长期事实。
     fn remember(&mut self, text: &str) -> Result<(), String>;
 
+    /// 教它一篇**资料**（进知识库）。
+    ///
+    /// ⚠️ 和 [`Notebook::remember`] 的分工（⛔ 别混）：
+    ///
+    /// | | 记什么 | 多长 | 什么时候用 |
+    /// |---|---|---|
+    /// | `remember` | 关于**用户**的一条事实 | 短（几十字） | ⭐ **常驻**提示词 |
+    /// | `learn` | 一篇**资料** | 长（可以几千字） | ⭐ **按需**检索（`recall`） |
+    ///
+    /// ⛔ 别拿 `learn` 记"用户叫小明"（那会永远检索不到、还白占索引）。
+    fn learn(&mut self, title: &str, text: &str) -> Result<(), String>;
+
+    /// `(记忆条数, 知识库篇数)` —— 给页面看的。
+    fn stats(&self) -> (usize, usize);
+
     /// **全部**记忆 —— 提示词要把它们带进去。
     ///
     /// ⚠️ 返回 `Result` 是有意的：读不到就**如实报**，让调用方决定
@@ -379,6 +394,12 @@ pub struct NoNotebook;
 impl Notebook for NoNotebook {
     fn remember(&mut self, _text: &str) -> Result<(), String> {
         Err("没配笔记本 —— 记不下来".to_string())
+    }
+    fn learn(&mut self, _title: &str, _text: &str) -> Result<(), String> {
+        Err("没配笔记本 —— 教不了".to_string())
+    }
+    fn stats(&self) -> (usize, usize) {
+        (0, 0)
     }
     fn memories(&self) -> Result<Vec<Note>, String> {
         Ok(Vec::new())

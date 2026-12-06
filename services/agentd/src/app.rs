@@ -126,6 +126,7 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             ("GET", "/health") => Response::text(200, "ok\n"),
             ("POST", "/chat") => self.chat_form(req),
             ("POST", "/api/chat") => self.chat_json(req),
+            ("POST", "/learn") => self.learn_form(req),
             ("GET", _) => Response::not_found(),
             ("POST", _) => Response::not_found(),
             _ => Response::text(405, "只支持 GET 和 POST\n"),
@@ -162,7 +163,37 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         }
         match self.say(&text) {
             Ok(_) => self.page(None),
-            Err(why) => self.page(Some(&why)),
+            Err(why) => self.page(Some((true, why))),
+        }
+    }
+
+    /// ⭐ **教它一份资料**（进知识库，按需检索）。
+    ///
+    /// ⚠️ 和对话里那句"记住…"是**两条路**：
+    /// - 对话 → 模型自己判断 → `memory_save`（短、**常驻**提示词）
+    /// - 这里 → 人**明确**喂一篇 → 知识库（长、**按需**检索）
+    fn learn_form(&self, req: &Request) -> Response {
+        let title = form_get(&req.body, "title").unwrap_or_default();
+        let text = form_get(&req.body, "text").unwrap_or_default();
+        if text.trim().is_empty() {
+            return self.page(Some((true, "资料内容是空的 —— 没喂进去".to_string())));
+        }
+
+        let Ok(mut st) = self.state.lock() else {
+            return Response::text(500, "内部锁坏了\n");
+        };
+        let title = if title.trim().is_empty() { "（没标题）".to_string() } else { title.trim().to_string() };
+        match st.brain.notebook_mut().learn(&title, &text) {
+            Ok(()) => {
+                let (m, d) = st.brain.notebook().stats();
+                drop(st);
+                self.page(Some((false, format!("喂进去了：《{title}》—— 现在知识库 {d} 篇、记忆 {m} 条"))))
+            }
+            // ⚠️ 教不进去就说清为什么（太长？没配笔记本？）
+            Err(why) => {
+                drop(st);
+                self.page(Some((true, format!("没喂进去：{why}"))))
+            }
         }
     }
 
@@ -202,7 +233,8 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
 
     // ─────────────────────── 页面 ───────────────────────
 
-    fn page(&self, error: Option<&str>) -> Response {
+    /// `flash` = `(是不是坏消息, 话)` —— 干完一件事回来说一句。
+    fn page(&self, flash: Option<(bool, String)>) -> Response {
         let Ok(st) = self.state.lock() else {
             return Response::text(500, "内部锁坏了\n");
         };
@@ -250,12 +282,26 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             }
         }
 
-        let err = match error {
-            Some(e) => format!("<div class=\"err\">⛔ {}</div>", html_escape(e)),
+        let flash_html = match flash {
+            Some((true, msg)) => format!("<div class=\"err\">⛔ {}</div>", html_escape(&msg)),
+            Some((false, msg)) => format!("<div class=\"ok\">✅ {}</div>", html_escape(&msg)),
             None => String::new(),
         };
 
-        Response::html(200, format!("{PAGE_HEAD}{log}{did}{err}{PAGE_TAIL}"))
+        // ⭐ 笔记本的条数 + 喂资料的口子（⚠️ 它是"教资料"，不是"说一句话"）
+        let (m, d) = st.brain.notebook().stats();
+        let learn = format!(
+            "<details class=\"learn\"><summary>📚 教它一份资料（现在知识库 {d} 篇 · 记忆 {m} 条）</summary>\
+             <form method=\"post\" action=\"/learn\">\
+             <input name=\"title\" placeholder=\"标题（不填也行）\">\
+             <textarea name=\"text\" rows=\"5\" placeholder=\"把资料贴这儿 —— 它以后能用 recall 查到\"></textarea>\
+             <button>喂进去</button>\
+             </form>\
+             <p class=\"hint\">⚠️ 短的一句事实（\"用户叫小明\"）不用放这儿 —— 直接跟它说，它会自己记。\
+             这里放的是<b>长资料</b>。</p></details>"
+        );
+
+        Response::html(200, format!("{PAGE_HEAD}{log}{did}{flash_html}{learn}{PAGE_TAIL}"))
     }
 }
 
@@ -299,7 +345,15 @@ h1{font-size:1.05rem;margin:0 0 .25rem;font-weight:600}
 .bot{background:#161a22;border:1px solid #232936}
 .who{display:block;font-size:.72rem;color:#7d879a;margin-bottom:.15rem}
 .empty,.did,.no,.err{color:#8b93a1;font-size:.82rem}
+.ok{color:#8fd48f;font-size:.85rem;margin:.4rem 0}
 audio{display:block;margin-top:.4rem;height:2rem;max-width:100%}
+.learn{margin:1rem 0;max-width:46rem}
+.learn summary{cursor:pointer;color:#8b93a1;font-size:.85rem}
+.learn form{display:flex;flex-direction:column;gap:.4rem;margin-top:.5rem}
+.learn textarea{padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
+                background:#151a22;color:inherit;font:inherit;resize:vertical}
+.learn button{align-self:flex-start}
+.hint{color:#6f7787;font-size:.78rem;margin:.35rem 0 0}
 .did{color:#8fd48f}.no{color:#e0a35c}.err{color:#f08a8a;white-space:pre-wrap}
 form{display:flex;gap:.5rem;max-width:46rem}
 input{flex:1;padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
@@ -503,6 +557,54 @@ mod tests {
         let without = app();
         without.handle(&post_form("/chat", "message=hi"));
         assert!(!without.handle(&get("/")).body_str().contains("<audio"));
+    }
+
+    // ── ⭐ 知识库的导入入口 ──
+
+    fn app_with_notes(tag: &str) -> (App<FakeLlm, FakeBody, brain_device::FileNotebook>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("agp-learn-{}-{tag}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let nb = brain_device::FileNotebook::open(&path).unwrap();
+        (App::new(Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb), path)
+    }
+
+    #[test]
+    fn 喂一份资料_进得去_而且页面上条数会涨() {
+        let (a, path) = app_with_notes("ok");
+
+        // "保养" / "每三个月上一点润滑油"
+        let res = a.handle(&post_form("/learn", "title=%E4%BF%9D%E5%85%BB&text=%E6%AF%8F%E4%B8%89%E4%B8%AA%E6%9C%88%E4%B8%8A%E6%B2%B9"));
+
+        assert_eq!(res.status, 200);
+        assert!(res.body_str().contains("喂进去了"), "没说喂进去了：{}", res.body_str());
+
+        let page = a.handle(&get("/")).body_str().to_string();
+        assert!(page.contains("知识库 1 篇"), "条数没涨：{page}");
+        assert!(page.contains("教它一份资料"), "页面上没有那个口子");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 喂空的要说清_不许假装收下了() {
+        let (a, path) = app_with_notes("empty");
+
+        let res = a.handle(&post_form("/learn", "title=x&text=++"));
+
+        assert_eq!(res.status, 200);
+        assert!(res.body_str().contains("资料内容是空的"), "{}", res.body_str());
+        assert!(!res.body_str().contains("喂进去了"), "⛔ 空的竟然说喂进去了");
+        assert!(a.handle(&get("/")).body_str().contains("知识库 0 篇"), "空的被收下了");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 没配笔记本时_喂进去要明确失败() {
+        // ⛔ 不许假装收下了
+        let res = app().handle(&post_form("/learn", "title=x&text=y"));
+        assert!(res.body_str().contains("没喂进去"), "{}", res.body_str());
+        assert!(res.body_str().contains("没配笔记本"), "理由要说清：{}", res.body_str());
     }
 
     #[test]

@@ -29,6 +29,11 @@ use crate::json::{self, Json};
 /// ⭐ 而且**不全带不等于丢了** —— 剩下的照样能被 `recall` 查到。
 pub const PROMPT_MEMORIES: usize = 50;
 
+/// 一篇知识库资料最多多少字。
+///
+/// ⚠️ 有上限是必要的：一次贴进来一本书，检索会变慢，而且它会**挤掉真正相关的东西**。
+const MAX_DOC_CHARS: usize = 20_000;
+
 /// 一条记忆。
 #[derive(Debug, Clone)]
 struct Memory {
@@ -153,18 +158,23 @@ impl FileNotebook {
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("挪不了 {}：{e}", self.path.display()))
     }
 
-    /// 加一篇知识库文档（🧪 现在还没有导入入口，先给接口 —— 落盘那部分已经通了）。
+    /// 加一篇知识库文档。
+    ///
+    /// ⚠️ 一篇文档**也有上限** —— 不然一次贴进来一本书，
+    ///    检索会变慢、而且它会挤掉真正相关的东西。
     pub fn add_doc(&mut self, title: &str, text: &str) -> Result<(), String> {
-        if text.trim().is_empty() {
-            return Err("文档内容是空的".to_string());
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("资料内容是空的".to_string());
+        }
+        if text.chars().count() > MAX_DOC_CHARS {
+            return Err(format!(
+                "这篇太长了（{} 字，单篇上限 {MAX_DOC_CHARS}）—— 拆开成几篇再喂",
+                text.chars().count()
+            ));
         }
         self.docs.push(Doc { title: title.trim().to_string(), text: text.to_string() });
         self.save()
-    }
-
-    /// 记忆条数 / 文档篇数（给页面看）。
-    pub fn stats(&self) -> (usize, usize) {
-        (self.memories.len(), self.docs.len())
     }
 }
 
@@ -187,6 +197,14 @@ impl Notebook for FileNotebook {
         }
         self.memories.push(Memory { text: text.to_string(), at: now_s() });
         self.save()
+    }
+
+    fn learn(&mut self, title: &str, text: &str) -> Result<(), String> {
+        self.add_doc(title, text)
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.memories.len(), self.docs.len())
     }
 
     fn memories(&self) -> Result<Vec<Note>, String> {
@@ -352,6 +370,26 @@ mod tests {
         let t = Tmp::new("missing");
         let n = FileNotebook::open(&t.0).unwrap();
         assert_eq!(n.stats(), (0, 0));
+    }
+
+    #[test]
+    fn 太长的资料要拒() {
+        let t = Tmp::new("toolong");
+        let mut n = FileNotebook::open(&t.0).unwrap();
+        let long = "字".repeat(MAX_DOC_CHARS + 1);
+        let err = n.learn("太长", &long).unwrap_err();
+        assert!(err.contains("太长"), "理由要说清：{err}");
+        assert_eq!(n.stats().1, 0, "被拒的不该进库");
+    }
+
+    #[test]
+    fn 教一篇资料_条数跟着涨() {
+        let t = Tmp::new("learn");
+        let mut n = FileNotebook::open(&t.0).unwrap();
+        assert_eq!(n.stats(), (0, 0));
+        n.remember("用户叫小明").unwrap();
+        n.learn("保养手册", "每三个月上油").unwrap();
+        assert_eq!(n.stats(), (1, 1), "记忆和资料要分开数");
     }
 
     #[test]

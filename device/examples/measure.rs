@@ -5,7 +5,8 @@
 //! measure image     ① omni 走 HTTP 带图片：几种传法哪个通
 //! measure tts       ② TTS 走 HTTP 出不出音频：几种端点形状哪个通
 //! measure latency   ③ 拼装式的端到端延时（omni 出文本 + TTS 出语音）
-//! measure all       ① ② ③（⛔ 不含 models —— 那条慢且花额度）
+//! measure asr       ⑤ 「听」（语音 → 文本）走哪个端点、什么形状
+//! measure all       ① ② ③（⛔ 不含 models / asr —— 那两条慢且花额度）
 //! ```
 //!
 //! ⚠️ **会花钱 / 用额度**，所以 ⛔ 不在 `make check` 里。
@@ -32,7 +33,7 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use brain_core::port::{Llm, Msg};
+use brain_core::port::{Llm, Msg, Voice};
 use brain_device::b64;
 use brain_device::llm_http::Transport;
 use brain_device::{CurlTransport, LlmHttp};
@@ -130,13 +131,14 @@ fn main() -> ExitCode {
         "latency" => verdicts.push(measure_latency(&ctx)),
         // ⚠️ 这条**不进 `all`** —— 它要逐个探一百多个模型，慢且会花一点额度。
         "models" => verdicts.push(measure_models(&ctx)),
+        "asr" => verdicts.push(measure_asr(&ctx)),
         "all" => {
             verdicts.push(measure_image(&ctx));
             verdicts.push(measure_tts(&ctx));
             verdicts.push(measure_latency(&ctx));
         }
         other => {
-            eprintln!("⛔ 不认识的子命令 {other}（可选：models / image / tts / latency / all）");
+            eprintln!("⛔ 不认识的子命令 {other}（可选：models / image / tts / latency / asr / all）");
             return ExitCode::from(2);
         }
     }
@@ -756,6 +758,107 @@ fn measure_models(ctx: &Ctx) -> Verdict {
     }
     v.notes.push("🟡 那些是**真·端点不对口**（图片生成 / embedding / 语音本来就不走 /chat/completions）".into());
     v.notes.push("⛔ 「没额度」和「没开通」是**两回事** —— 前者充值/领免费额度能解，后者要在控制台单独开通".into());
+    v
+}
+
+// ─────────────────────────── ⑤ ASR（语音 → 文本）───────────────────────────
+
+/// 量：**"听"这条路走哪个端点、什么形状**。
+///
+/// ⭐ 这条测量有个好处：它**自己造音频再喂回去** ——
+///    先用我们自己那把嗓子说一句**已知的话**，再把那段 wav 喂给 ASR，
+///    看它能不能**转回同一句话**。
+///    ⇒ 于是"通不通"不是看有没有报错，而是看**转回来对不对**（闭环可验）。
+fn measure_asr(ctx: &Ctx) -> Verdict {
+    const TITLE: &str = "⑤ ASR（语音 → 文本）";
+    println!("═══ {TITLE} ═══");
+
+    let mut v = Verdict::new(TITLE);
+
+    // ── 先造一段音频（**知道原话是什么**）──
+    let said = "今天天气不错";
+    println!("   先用自己的嗓子说一句「{said}」…");
+    let tts = brain_device::TtsHttp::new(
+        CurlTransport::default(),
+        ctx.key.clone(),
+        brain_device::tts::native_base(&ctx.base),
+        "qwen3-tts-flash",
+        "Cherry",
+    );
+    let wav = match tts.say(said) {
+        Ok(w) => w,
+        Err(why) => {
+            println!("   ⛔ 造音频失败：{}", truncate(&why, 200));
+            v.notes.push("⛔ **音频都造不出来**，这条路量不了".into());
+            return v;
+        }
+    };
+    println!("   造好了：{} 字节的 wav\n", wav.len());
+    let data_uri = format!("data:audio/wav;base64,{}", b64::encode(&wav));
+
+    let model = "qwen3-asr-flash";
+    let native = ctx.native_url("/services/aigc/multimodal-generation/generation");
+
+    // A · 原生端点，content 里放 `{"audio": data-uri}`（DashScope 多模态那套）
+    let a = ctx.post(
+        "A · 原生端点 · content:[{audio: data-uri}]",
+        &native,
+        &format!(
+            r#"{{"model":"{model}","input":{{"messages":[{{"role":"user","content":[{{"audio":"{data_uri}"}}]}}]}}}}"#
+        ),
+    );
+    println!("{}", a.render());
+
+    // B · OpenAI 那套 `input_audio`
+    let b = ctx.post(
+        "B · /chat/completions · content:[{input_audio}]（OpenAI 形状）",
+        &ctx.url("/chat/completions"),
+        &format!(
+            r#"{{"model":"{model}","messages":[{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{}","format":"wav"}}}}]}}]}}"#,
+            b64::encode(&wav)
+        ),
+    );
+    println!("{}", b.render());
+
+    // C · 原生端点，input 直接给 audio
+    let c = ctx.post(
+        "C · 原生端点 · input.audio",
+        &native,
+        &format!(r#"{{"model":"{model}","input":{{"audio":"{data_uri}"}}}}"#),
+    );
+    println!("{}", c.render());
+
+    // D · 对照组：纯文本（证明"这条端点对它是通的"）
+    let d = ctx.post(
+        "D · 对照组 · 同型号纯文本",
+        &ctx.url("/chat/completions"),
+        &format!(r#"{{"model":"{model}","max_tokens":8,"messages":[{{"role":"user","content":"1"}}]}}"#),
+    );
+    println!("{}", d.render());
+
+    let probes = [&a, &b, &c, &d];
+    // ⭐ **判据不是"没报错"，是"转回来的对不对"**
+    for (i, p) in [&a, &b, &c].iter().enumerate() {
+        if p.err.is_none() {
+            let back = p.body.contains(said) || p.body.contains("天气");
+            v.got = true;
+            v.notes.push(format!(
+                "🎯 {} 通了 —— {}",
+                ["A", "B", "C"][i],
+                if back { "而且**转回来的就是原话** ✓" } else { "但转回来的**不是原话** —— ⚠️ 形状对、内容不对，得看返回体" }
+            ));
+            v.notes.push(format!("   原样：{}", truncate(p.body.trim(), 200)));
+        }
+    }
+    if !v.got {
+        if probes.iter().any(|p| p.endpoint_missing()) {
+            v.notes.push("⛔ 有 404 —— 那几条端点不存在".into());
+        }
+        if probes.iter().any(|p| p.is_no_quota()) {
+            v.notes.push("⛔ 有 Unpurchased —— 那个模型没额度".into());
+        }
+        v.notes.push("⭐ 三条形状都没通 ⇒ 换个形状再试（看上面各自的原样返回）".into());
+    }
     v
 }
 
