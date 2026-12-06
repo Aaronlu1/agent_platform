@@ -324,40 +324,10 @@ fn extract_audio_url(body: &str) -> Option<String> {
     v.get("output")?.get("audio")?.get("url")?.as_str().map(str::to_string)
 }
 
-/// ⭐ **第三跳**：把音频从**预签名 URL** 下下来。
-///
-/// ⛔ 不走 `Transport`：它是 **GET**（那个 trait 只有 POST），
-///    而且**不需要鉴权**（预签名 URL 自带签名）。
-/// ⚠️ 但那个 URL **本身是凭据** ⇒ 所以也**不进 argv**，走 curl 配置（0600、用完即删）。
-///
-/// ⭐ 这一跳是量出来的意外收获：本来以为 TTS 直接吐字节，
-///    实测它只给了个 **URL** —— 于是拼装式又多了一跳。
-fn download(url: &str) -> Result<Vec<u8>, String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let path = std::env::temp_dir().join(format!("agp-dl-{}.conf", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("写不了 {}：{e}", path.display()))?;
-    f.write_all(format!("silent\nshow-error\nmax-time = 60\nurl = \"{url}\"\n").as_bytes())
-        .map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
-    drop(f);
-
-    let out = std::process::Command::new("curl").arg("--config").arg(&path).output();
-    let _ = std::fs::remove_file(&path);
-
-    let out = out.map_err(|e| format!("起不了 curl：{e}"))?;
-    if !out.status.success() {
-        return Err(format!("下载失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(out.stdout)
-}
-
+// ⚠️ 原来这里有个本地 `download()` 自由函数（第三跳用）。
+//    🧪 写判据时发现**测试拦不住它**（它会真去起 curl）⇒ 已搬进 `Transport::get`
+//    （见 `llm_http.rs`，连同"签名不进 argv"那条纪律）。
+//    ⭐ 第三跳本身还在 —— 它在 `measure_latency` 里调 `ctx.transport.get(u)`。
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -841,6 +811,10 @@ impl<T: brain_device::llm_http::Transport> brain_device::llm_http::Transport for
         };
         self.inner.post_lines(url, headers, body, &mut wrapper)
     }
+
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.inner.get(url)
+    }
 }
 
 fn measure_latency(ctx: &Ctx) -> Verdict {
@@ -915,7 +889,7 @@ fn measure_latency(ctx: &Ctx) -> Verdict {
     //    实测它只给一个预签名 URL —— 于是拼装式**又多了一跳**。
     if let Some(u) = &audio_url {
         let started = Instant::now();
-        match download(u) {
+        match ctx.transport.get(u) {
             Ok(bytes) => {
                 let ms = started.elapsed().as_millis();
                 let head = &bytes[..4.min(bytes.len())];

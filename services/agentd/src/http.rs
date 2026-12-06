@@ -18,32 +18,62 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
+    /// ⚠️ **不带查询串** —— 它单独在 [`Request::query`] 里。
     pub path: String,
+    /// 查询串（⛔ 不含 `?`）。
+    ///
+    /// ⭐ 它是"加 `/say?t=…` 那条路"逼出来的：原来直接**扔掉**了，
+    ///    于是那个端点根本拿不到要念的那句话。
+    pub query: String,
     pub body: String,
 }
 
 /// 一个要发回去的响应。
+///
+/// ⚠️ `body` 是 **`Vec<u8>` 而不是 `String`** —— 因为 ⛔ **wav 不是合法 UTF-8**。
+///    HTTP 的 body 本来就是**字节**；文本只是其中一种。
+///    🧪 这一改是"加 `audio/wav` 那条路"逼出来的：不改的话根本发不出音频。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
-    pub body: String,
+    pub body: Vec<u8>,
     /// 额外响应头（目前只为 303 的 `Location`）。
     pub extra: Vec<(String, String)>,
 }
 
 impl Response {
+    fn text_like(status: u16, content_type: &'static str, body: impl Into<String>) -> Self {
+        Self { status, content_type, body: body.into().into_bytes(), extra: Vec::new() }
+    }
     pub fn html(status: u16, body: impl Into<String>) -> Self {
-        Self { status, content_type: "text/html; charset=utf-8", body: body.into(), extra: Vec::new() }
+        Self::text_like(status, "text/html; charset=utf-8", body)
     }
     pub fn text(status: u16, body: impl Into<String>) -> Self {
-        Self { status, content_type: "text/plain; charset=utf-8", body: body.into(), extra: Vec::new() }
+        Self::text_like(status, "text/plain; charset=utf-8", body)
     }
     pub fn json(status: u16, body: impl Into<String>) -> Self {
-        Self { status, content_type: "application/json; charset=utf-8", body: body.into(), extra: Vec::new() }
+        Self::text_like(status, "application/json; charset=utf-8", body)
+    }
+    /// ⭐ 二进制（音频那种）。
+    pub fn binary(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self { status, content_type, body, extra: Vec::new() }
     }
     pub fn not_found() -> Self {
         Self::text(404, "没有这个页面\n")
+    }
+
+    /// 把 body 当文本看（⚠️ 只给**文本响应**用；二进制上别用它）。
+    ///
+    /// ⚠️ 用"有损"转换 —— 判据里拿它断言文本内容很方便，
+    ///    但真发二进制的时候**别经过它**（那会把字节弄坏）。
+    ///
+    /// ⚠️ `#[cfg(test)]`：**只有判据用它**。生产代码里没人拿响应体当文本
+    ///    （要发的字节直接由 [`render`] 出去）。⛔ 不加这个标记的话，
+    ///    二进制那条编译会报"never used"。
+    #[cfg(test)]
+    pub fn body_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
     }
 }
 
@@ -76,7 +106,7 @@ pub fn render(res: &Response) -> Vec<u8> {
     head.push_str("\r\n");
 
     let mut out = head.into_bytes();
-    out.extend_from_slice(res.body.as_bytes());
+    out.extend_from_slice(&res.body);
     out
 }
 
@@ -103,10 +133,14 @@ pub fn parse_request(raw: &str) -> Result<Request, String> {
         return Err("方法为空".to_string());
     }
 
-    // ⚠️ 路径带查询串时切掉（我们不用查询串，但别把它拼进路径里去匹配）
-    let path = path.split('?').next().unwrap_or("").to_string();
+    // ⚠️ 路径和查询串**分开存**：路径用来路由（⛔ 别把 `?t=…` 拼进去匹配），
+    //    查询串单独拿着（`/say?t=…` 要用）。
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (path, String::new()),
+    };
 
-    Ok(Request { method, path, body: body.to_string() })
+    Ok(Request { method, path, query, body: body.to_string() })
 }
 
 /// 把读到的**头**（每行**带**行尾）和**体**拼成 [`parse_request`] 要的形状。
@@ -176,6 +210,29 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 编成能放进查询串的样子。
+///
+/// ⚠️ 空格编成 `%20`（⛔ 不是 `+`）—— 两者 `url_decode` 都吃，
+///    但 `%20` 在**路径**里也安全，少一个"换个位置就坏"的坑。
+///
+/// ⭐ 中文必须编：不编的话，那句话会带上 `&` `?` `#` 这类字符，
+///    把 URL 从中间截断 —— 症状是"念出来的只有前半句"。
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            b => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
 /// ⛔ **别信用户输入** —— 它要拼进 HTML 里。
 ///
 /// ⚠️ 不转义的话，用户在输入框里写一段 `<script>` 就能在这页面上执行。
@@ -218,9 +275,18 @@ mod tests {
     }
 
     #[test]
-    fn 查询串不并进路径() {
-        let r = parse_request("GET /?a=1 HTTP/1.1\r\n\r\n").unwrap();
-        assert_eq!(r.path, "/");
+    fn 查询串和路径分开存() {
+        let r = parse_request("GET /?a=1&b=%E4%BD%A0 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.path, "/", "路径里不该混进查询串");
+        assert_eq!(r.query, "a=1&b=%E4%BD%A0", "查询串要单独留着");
+        // ⭐ 查询串也能用同一个表单解码器取（`/say?t=…` 就靠这个）
+        assert_eq!(form_get(&r.query, "b").as_deref(), Some("你"));
+    }
+
+    #[test]
+    fn 没有查询串时是空的() {
+        let r = parse_request("GET /prompt HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.query, "");
     }
 
     #[test]
@@ -269,6 +335,23 @@ mod tests {
         assert_eq!(url_decode("%"), "%");
         assert_eq!(url_decode("%zz"), "%zz");
         assert_eq!(url_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn 编码解码能转一圈() {
+        // ⭐ 往返 —— 不然"点 🔒 念出来"会念错或者只念半句
+        for case in ["你好，世界！", "a b&c=d?e#f", "往前走两步", "", "100%", "emoji😀"] {
+            assert_eq!(url_decode(&url_encode(case)), case, "转一圈对不上：{case:?}");
+        }
+    }
+
+    #[test]
+    fn 编码会把危险字符吃掉() {
+        // ⚠️ 不编的话 `&` `?` `#` 会把 URL 从中间截断
+        let e = url_encode("a&b?c#d e");
+        assert!(!e.contains('&') && !e.contains('?') && !e.contains('#') && !e.contains(' '), "{e}");
+        // ASCII 安全字符保持原样（URL 短一点、可读）
+        assert_eq!(url_encode("abc-1_2.3~"), "abc-1_2.3~");
     }
 
     #[test]

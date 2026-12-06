@@ -287,6 +287,36 @@ pub struct BodyState {
     pub battery_v: f64,
 }
 
+/// ⭐ **接口④：嗓子**（文本 → 语音）。
+///
+/// ## ⚠️ 为什么和 [`Llm`] 分开是**故意的**
+///
+/// 🧪 2026-12-06 量过两件事：
+/// 1. `qwen3.8-omni-flash`（HTTP 那个）**只出文本** —— 想要声音就**必然**要再拼一个 TTS
+/// 2. 那个 TTS **走的是另一个端点**（原生形状），回来的还是个**预签名 URL**（还要再下一跳）
+///
+/// ⇒ 所以"说"是一个**独立的、可换的**环节，⛔ 不是模型自带的。
+/// 这也是为什么小小白那套的"语音"和"对话"是两条路 —— 不是它设计得复杂，是**现实如此**。
+///
+/// ## ⚠️ `&self` 而不是 `&mut self`
+///
+/// 它要能被**多线程共享**（网页上几个人同时点"念出来"）。
+/// 需要缓存的实现，自己在里面加锁 —— ⛔ 别把 `&mut` 传染给调用方。
+pub trait Voice {
+    /// 把一句文本合成语音，返回**音频字节**（wav）。
+    fn say(&self, text: &str) -> Result<Vec<u8>, String>;
+}
+
+/// ⛔ **没配嗓子时的占位** —— 照样**不静默成功**：说不了就明确说"没配"。
+#[derive(Debug, Default)]
+pub struct NoVoice;
+
+impl Voice for NoVoice {
+    fn say(&self, _text: &str) -> Result<Vec<u8>, String> {
+        Err("没配嗓子 —— 说不了".to_string())
+    }
+}
+
 /// 一条查到的东西。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {

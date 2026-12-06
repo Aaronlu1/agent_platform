@@ -10,14 +10,14 @@
 //!    （混进对话里既乱、又把内部结构泄给看页面的人）
 //! 3. ⛔ **用户输入拼进 HTML 前必须转义**（见 `http::html_escape`）
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use brain_core::port::{Body, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec};
+use brain_core::port::{Body, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec, Voice};
 use brain_core::prompt::{system_prompt, Persona};
 use brain_core::{tools, Brain, TurnReport};
 use brain_device::json::{self, Json};
 
-use crate::http::{form_get, html_escape, Request, Response};
+use crate::http::{form_get, html_escape, url_encode, Request, Response};
 
 /// 页面上最多显示多少条历史（`Brain` 自己留着全部，这里只是别把页面撑爆）。
 const SHOW_LAST: usize = 40;
@@ -37,6 +37,13 @@ pub struct App<L: Llm, B: Body, N: Notebook = NoNotebook> {
     persona: Persona,
     tools: Vec<ToolSpec>,
     state: Mutex<State<L, B, N>>,
+    /// ⭐ **嗓子**（文本 → 语音）。
+    ///
+    /// ⚠️ 用 `Arc<dyn Voice>` 而**不是**再加一个类型参数（`App<L,B,N,V>`）：
+    ///    四个泛型参数会让每一处签名都变长，而这条路**不在热路径上**（点一下才合成一次）。
+    ///    ⭐ 而且 `None` 是**合法状态**（假大脑模式下没嗓子）——
+    ///    那时页面**不给**播放器，而不是给一个点了报错的按钮。
+    voice: Option<Arc<dyn Voice + Send + Sync>>,
 }
 
 impl<L: Llm, B: Body> App<L, B, NoNotebook> {
@@ -54,6 +61,13 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
     /// ⭐ `notebook` 必须**显式给** —— ⛔ 不静默拿一个默认的。
     pub fn new(persona: Persona, llm: L, body: B, notebook: N) -> Self {
         build_app(persona, llm, body, notebook)
+    }
+
+    /// ⭐ 配一把嗓子（文本 → 语音）。不给就是**没嗓子** ——
+    /// 那时页面**不显示**播放器（⛔ 不给一个点了报错的按钮）。
+    pub fn with_voice(mut self, voice: Arc<dyn Voice + Send + Sync>) -> Self {
+        self.voice = Some(voice);
+        self
     }
 
     /// ⭐ 拿记忆（组装提示词要用）。
@@ -108,12 +122,33 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") => self.page(None),
             ("GET", "/prompt") => Response::text(200, self.prompt_text()),
+            ("GET", "/say") => self.say_audio(req),
             ("GET", "/health") => Response::text(200, "ok\n"),
             ("POST", "/chat") => self.chat_form(req),
             ("POST", "/api/chat") => self.chat_json(req),
             ("GET", _) => Response::not_found(),
             ("POST", _) => Response::not_found(),
             _ => Response::text(405, "只支持 GET 和 POST\n"),
+        }
+    }
+
+    /// ⭐ **把一句话念出来** → 返回 wav 字节。
+    ///
+    /// ⚠️ 是 GET（`<audio src=…>` 只能 GET），所以那句话走**查询串**。
+    ///    页面用 [`url_encode`] 编过，这里用 `form_get` 解 —— 两边是同一套。
+    fn say_audio(&self, req: &Request) -> Response {
+        let Some(voice) = &self.voice else {
+            // ⚠️ 没配嗓子就**明说**，⛔ 不给个空音频让浏览器干等
+            return Response::text(503, "这台没配嗓子（加 --live 才有）\n");
+        };
+        let text = match form_get(&req.query, "t") {
+            Some(t) if !t.trim().is_empty() => t,
+            _ => return Response::text(400, "缺少 t（要念的那句话）\n"),
+        };
+        match voice.say(&text) {
+            Ok(bytes) => Response::binary(200, "audio/wav", bytes),
+            // ⚠️ 出错要**把它说的话带上**（可能带服务端原话）
+            Err(why) => Response::text(502, format!("念不出来：{why}\n")),
         }
     }
 
@@ -182,8 +217,21 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
                 // ⛔ system / tool / 空的 assistant 都不上页面（要看去 /prompt）
                 _ => continue,
             };
+            // ⭐ 能念出来的，气泡里放个播放器。
+            //    ⛔ **没有一行 JS** —— `<audio controls>` 就是浏览器原生的按钮。
+            //    ⭐ 而 `preload="none"` 意味着**点了才去合成** —— 合成要花钱，
+            //      不该一打开页面就把每句都念一遍。
+            let audio = if self.voice.is_some() && matches!(m.role, Role::Assistant) {
+                // ⚠️ 那句文本要**编过**才能进 URL（不编的话 `&` `#` 会把 URL 截断）
+                format!(
+                    "<audio controls preload=\"none\" src=\"/say?t={}\"></audio>",
+                    url_encode(m.text.trim())
+                )
+            } else {
+                String::new()
+            };
             log.push_str(&format!(
-                "<div class=\"m {class}\"><span class=\"who\">{who}</span>{}</div>",
+                "<div class=\"m {class}\"><span class=\"who\">{who}</span>{}{audio}</div>",
                 html_escape(&m.text)
             ));
         }
@@ -216,7 +264,7 @@ fn build_app<L: Llm, B: Body, N: Notebook>(persona: Persona, llm: L, body: B, no
     let tools = tools::enabled(persona.can_move);
     let prompt = system_prompt(&persona, &body.state(), &tools, &[]);
     let brain = Brain::new(llm, body, prompt).with_tools(tools.clone()).with_notebook(notebook);
-    App { persona, tools, state: Mutex::new(State { brain, last: None }) }
+    App { persona, tools, state: Mutex::new(State { brain, last: None }), voice: None }
 }
 
 /// 把意图说成人话 —— ⛔ 意图是给机器的，页面上要说人话。
@@ -251,6 +299,7 @@ h1{font-size:1.05rem;margin:0 0 .25rem;font-weight:600}
 .bot{background:#161a22;border:1px solid #232936}
 .who{display:block;font-size:.72rem;color:#7d879a;margin-bottom:.15rem}
 .empty,.did,.no,.err{color:#8b93a1;font-size:.82rem}
+audio{display:block;margin-top:.4rem;height:2rem;max-width:100%}
 .did{color:#8fd48f}.no{color:#e0a35c}.err{color:#f08a8a;white-space:pre-wrap}
 form{display:flex;gap:.5rem;max-width:46rem}
 input{flex:1;padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
@@ -292,7 +341,7 @@ mod tests {
     fn 首页能打开() {
         let res = app().handle(&get("/"));
         assert_eq!(res.status, 200);
-        assert!(res.body.contains("小小白"));
+        assert!(res.body_str().contains("小小白"));
     }
 
     #[test]
@@ -311,8 +360,8 @@ mod tests {
         let a = app();
         let res = a.handle(&post_form("/chat", "message=%E4%BD%A0%E5%A5%BD")); // "你好"
         assert_eq!(res.status, 200);
-        assert!(res.body.contains("你好"), "用户那句没上页面");
-        assert!(res.body.contains("你好呀，我是小小白。"), "回复没上页面");
+        assert!(res.body_str().contains("你好"), "用户那句没上页面");
+        assert!(res.body_str().contains("你好呀，我是小小白。"), "回复没上页面");
     }
 
     #[test]
@@ -321,18 +370,18 @@ mod tests {
         // 用空格提交 —— 页面刷新了，但**不该去花钱打一次模型**
         let res = a.handle(&post_form("/chat", "message=+"));
         assert_eq!(res.status, 200);
-        assert!(!res.body.contains("小小白<span"), "空提交不该产生一轮对话：{}", res.body);
+        assert!(!res.body_str().contains("小小白<span"), "空提交不该产生一轮对话：{}", res.body_str());
     }
 
     #[test]
     fn 提示词不上页面_但去_prompt_能看() {
         let a = app();
         let res = a.handle(&post_form("/chat", "message=hi"));
-        assert!(!res.body.contains("[身体控制]"), "⛔ system 提示词混进对话页了");
+        assert!(!res.body_str().contains("[身体控制]"), "⛔ system 提示词混进对话页了");
 
         let p = a.handle(&get("/prompt"));
-        assert!(p.body.contains("[身体控制]"), "提示词那一页应该看得到");
-        assert!(p.body.contains("robot_walk"), "应该列出工具表");
+        assert!(p.body_str().contains("[身体控制]"), "提示词那一页应该看得到");
+        assert!(p.body_str().contains("robot_walk"), "应该列出工具表");
     }
 
     #[test]
@@ -340,8 +389,8 @@ mod tests {
         let a = app();
         let evil = "%3Cscript%3Ealert(1)%3C%2Fscript%3E"; // <script>alert(1)</script>
         let res = a.handle(&post_form("/chat", &format!("message={evil}")));
-        assert!(!res.body.contains("<script>alert"), "⛔ 注入进去了");
-        assert!(res.body.contains("&lt;script&gt;"), "应该被转义");
+        assert!(!res.body_str().contains("<script>alert"), "⛔ 注入进去了");
+        assert!(res.body_str().contains("&lt;script&gt;"), "应该被转义");
     }
 
     #[test]
@@ -352,7 +401,7 @@ mod tests {
             FakeBody::new(),
         );
         let res = a.handle(&post_form("/chat", "message=%E8%B5%B0"));
-        assert!(res.body.contains("下发给小脑"), "意图没摆出来：{}", res.body);
+        assert!(res.body_str().contains("下发给小脑"), "意图没摆出来：{}", res.body_str());
     }
 
     #[test]
@@ -363,7 +412,7 @@ mod tests {
             FakeBody::new(),
         );
         let res = a.handle(&post_form("/chat", "message=%E9%A3%9E"));
-        assert!(res.body.contains("被拒"), "被拒没摆出来：{}", res.body);
+        assert!(res.body_str().contains("被拒"), "被拒没摆出来：{}", res.body_str());
     }
 
     #[test]
@@ -377,7 +426,7 @@ mod tests {
         let res = a.handle(&req);
 
         assert_eq!(res.status, 200);
-        let v = json::parse(&res.body).unwrap();
+        let v = json::parse(&res.body_str()).unwrap();
         assert_eq!(v.get("reply").and_then(Json::as_str), Some("好嘞，看我的。"));
         let intents = v.get("intents").and_then(Json::as_arr).unwrap();
         assert_eq!(intents.len(), 1);
@@ -389,7 +438,71 @@ mod tests {
         let req = parse_request("POST /api/chat HTTP/1.1\r\n\r\n{}").unwrap();
         let res = app().handle(&req);
         assert_eq!(res.status, 400);
-        assert!(res.body.contains("message"));
+        assert!(res.body_str().contains("message"));
+    }
+
+    // ── ⭐ 嗓子那条路 ──
+
+    /// 一把假嗓子（⛔ 不起 curl、不花钱）。
+    struct FakeVoice;
+    impl Voice for FakeVoice {
+        fn say(&self, text: &str) -> Result<Vec<u8>, String> {
+            let mut v = b"RIFF".to_vec();
+            v.extend_from_slice(text.as_bytes());
+            Ok(v)
+        }
+    }
+
+    fn app_with_voice() -> App<FakeLlm, FakeBody, NoNotebook> {
+        app().with_voice(std::sync::Arc::new(FakeVoice))
+    }
+
+    #[test]
+    fn 念出来那条路_真的返回_wav() {
+        let a = app_with_voice();
+        a.handle(&post_form("/chat", "message=hi")); // 先聊一句，页面上才有人可念
+
+        let res = a.handle(&get("/say?t=%E4%BD%A0%E5%A5%BD")); // "你好"
+
+        assert_eq!(res.status, 200);
+        assert_eq!(res.content_type, "audio/wav");
+        // ⭐ 是**字节**回的，而且里面就是那句原话（假嗓子把它塞在头后面）
+        assert!(res.body.starts_with(b"RIFF"), "不是 wav：{:?}", &res.body[..4.min(res.body.len())]);
+        assert!(res.body.windows(6).any(|w| w == "你好".as_bytes()), "念的不是那句话");
+    }
+
+    #[test]
+    fn 没配嗓子时_明说没配_而不是给个空音频() {
+        let res = app().handle(&get("/say?t=x"));
+        assert_eq!(res.status, 503);
+        assert!(res.body_str().contains("没配嗓子"), "{}", res.body_str());
+    }
+
+    #[test]
+    fn 没给_t_要说清() {
+        let res = app_with_voice().handle(&get("/say"));
+        assert_eq!(res.status, 400);
+        assert!(res.body_str().contains("缺少 t"));
+    }
+
+    #[test]
+    fn 有嗓子时页面才有播放器() {
+        // ⭐ 有嗓子：气泡里出现 `<audio>`，而且 src 指向 `念出来` 那条路
+        let with = app_with_voice();
+        with.handle(&post_form("/chat", "message=hi"));
+        let page = with.handle(&get("/")).body_str().to_string();
+        assert!(page.contains("<audio"), "有嗓子却没给播放器：{page}");
+        assert!(page.contains("/say?t="), "播放器没指向 /say");
+        // ⚠️ `preload="none"` —— 合成**要花钱**，不该一打开页面就全念一遍
+        assert!(page.contains("preload=\"none\""), "⛔ 会一打开页面就去合成");
+    }
+
+    #[test]
+    fn 没嗓子时_页面不给播放器() {
+        // ⛔ 不给一个**点了报错**的按钮 —— 那比没有更坏
+        let without = app();
+        without.handle(&post_form("/chat", "message=hi"));
+        assert!(!without.handle(&get("/")).body_str().contains("<audio"));
     }
 
     #[test]

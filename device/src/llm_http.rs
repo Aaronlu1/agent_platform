@@ -96,6 +96,17 @@ pub trait Transport {
         body: &str,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<(), String>;
+
+    /// GET 下来整块字节。
+    ///
+    /// ⚠️ 它是给**预签名 URL** 用的（TTS 回来那个）：那种 URL **自带签名、不需要鉴权**。
+    /// ⛔ 但那个 URL **本身就是凭据** —— 实现里**不许把它放进 `argv`**
+    ///    （`ps` 看得见），走 0600 的配置文件、用完即删。
+    ///    ⭐ 这条纪律**不分 GET / POST**。
+    ///
+    /// ⚠️ 当初它是 `tts.rs` 里一个自由函数 —— 🧪 写判据时才发现**测试拦不住它**
+    ///    （它会真去起 curl）。搬进 trait 之后，测试塞一个假传输就拦住了。
+    fn get(&self, url: &str) -> Result<Vec<u8>, String>;
 }
 
 /// 真传输：`curl`。
@@ -124,6 +135,34 @@ impl Transport for CurlTransport {
         // ⚠️ 无论成败都清掉（里面可能有密钥）
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = scratch_dir()?;
+        let conf = dir.join("get.conf");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&conf)
+            .map_err(|e| format!("写不了 {}：{e}", conf.display()))?;
+        let body = format!("silent\nshow-error\nmax-time = {}\nurl = \"{}\"\n", self.timeout_s, conf_escape(url));
+        f.write_all(body.as_bytes()).map_err(|e| format!("写配置失败：{e}"))?;
+        drop(f);
+
+        let out = std::process::Command::new(&self.curl).arg("--config").arg(&conf).output();
+        // ⚠️ 无论成败都清掉（URL 里有签名）
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let out = out.map_err(|e| format!("起不了 curl：{e}"))?;
+        if !out.status.success() {
+            return Err(format!("下载失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(out.stdout)
     }
 }
 
@@ -630,6 +669,10 @@ mod tests {
     }
 
     impl Transport for Replay {
+        fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
+            Err("重放传输不下载".to_string())
+        }
+
         fn post_lines(
             &self,
             _url: &str,

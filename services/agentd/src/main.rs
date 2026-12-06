@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use brain_core::port::{Body, Llm, Notebook};
 use brain_core::prompt::Persona;
-use brain_device::{CurlTransport, FakeBody, FakeLlm, FileNotebook, LlmHttp};
+use brain_device::{CurlTransport, FakeBody, FakeLlm, FileNotebook, LlmHttp, TtsHttp};
 
 use crate::app::App;
 
@@ -145,8 +145,24 @@ fn run() -> i32 {
     if live {
         match LlmHttp::from_env(CurlTransport::default()) {
             Ok(llm) => {
-                println!("⭐ 用真模型：{} @ {}\n", llm.config().model, llm.config().base_url);
-                run_app(Arc::new(App::new(persona, llm, body, notebook)), mode)
+                println!("⭐ 用真模型：{} @ {}", llm.config().model, llm.config().base_url);
+                let app = App::new(persona, llm, body, notebook);
+                // ⭐ **嗓子** —— 和模型是**同一把 key**（TTS 也是那个账号的能力）。
+                // ⚠️ 它起不来**不该让整个服务起不来**（大脑照样能聊），
+                //    但 ⛔ 也不许悄悄算了 —— 明确说一声，页面上就没有播放器。
+                let app = match TtsHttp::from_env(CurlTransport::default()) {
+                    Ok(t) => {
+                        println!("⭐ 嗓子：{}（音色 {}）—— 网页上每条回复都能「念出来」", t.model(), t.voice());
+                        app.with_voice(Arc::new(t))
+                    }
+                    Err(why) => {
+                        eprintln!("⚠️ 起不了嗓子：{why}");
+                        eprintln!("   （浏览器里就没有「念出来」了；大脑本身不受影响）");
+                        app
+                    }
+                };
+                println!();
+                run_app(Arc::new(app), mode)
             }
             Err(why) => {
                 eprintln!("⛔ 起不了真模型：{why}");
@@ -155,7 +171,7 @@ fn run() -> i32 {
             }
         }
     } else {
-        println!("（假大脑模式 —— 加 --live 才用真模型）\n");
+        println!("（假大脑模式 —— 加 --live 才用真模型和嗓子）\n");
         run_app(Arc::new(App::new(persona, FakeLlm::echo(), body, notebook)), mode)
     }
 }

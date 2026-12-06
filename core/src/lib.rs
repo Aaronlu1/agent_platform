@@ -9,6 +9,7 @@
 //! | [`port::Llm`] | 大模型（云 API / 本地） | `device/` |
 //! | [`port::Body`] | **小脑**（50 Hz 控制循环） | `device/`（将来接 robotd 的控制面） |
 //! | [`port::Notebook`] | **长期记忆 + 知识库** | `device/`（要落盘） |
+//! | [`port::Voice`] | **嗓子**（文本 → 语音） | `device/`（走 TTS 端点） |
 //!
 //! ⭐ **接口住在这里**（高层定义它需要的），实现住在 `device/` —— 这是依赖倒置，
 //! 和 radxa_platform 把 [`RobotIo`] 放在 `core` 是同一个决定。
@@ -36,7 +37,7 @@ pub mod tools;
 pub use brain::{Brain, TurnReport};
 pub use notes::{rank, tokenize};
 pub use port::{
-    Body, BodyState, Intent, Llm, LlmOutcome, Msg, NoNotebook, Note, NoteSource, Notebook, Param, ParamKind, Role,
-    ToolCall, ToolSpec, Value,
+    Body, BodyState, Intent, Llm, LlmOutcome, Msg, NoNotebook, NoVoice, Note, NoteSource, Notebook, Param, ParamKind,
+    Role, ToolCall, ToolSpec, Value, Voice,
 };
 pub use prompt::{system_prompt, Persona};
