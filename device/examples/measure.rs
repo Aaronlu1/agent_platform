@@ -793,8 +793,33 @@ fn measure_asr(ctx: &Ctx) -> Verdict {
             return v;
         }
     };
-    println!("   造好了：{} 字节的 wav\n", wav.len());
-    let data_uri = format!("data:audio/wav;base64,{}", b64::encode(&wav));
+    println!("   造好了：{} 字节的 wav", wav.len());
+
+    // ⭐⭐ **拆开再用我们自己的头包回去** ——
+    //     这样验的不只是"ASR 收 wav"，还有"**我们造的 wav 它收**"。
+    //     🎯 浏览器那条路正是这么走的：它发**裸 PCM**，服务端套头（见 `device::wav`）。
+    let (samples, rate, ch) = match brain_device::wav::pcm16(&wav) {
+        Ok(v) => v,
+        Err(why) => {
+            println!("   ⛔ 拆不开：{why}");
+            v.notes.push("⛔ **连自己造出来的 wav 都拆不开** —— 先修 `device::wav`".into());
+            return v;
+        }
+    };
+    let rebuilt = brain_device::wav::from_pcm16(&samples, rate, ch);
+    println!(
+        "   拆开再包回去：{} 个采样 · {rate} Hz · {ch} 声道 · {} 字节",
+        samples.len(),
+        rebuilt.len()
+    );
+    // ⚠️ **不比字节**：TTS 那个是**流式 wav**（长度字段是占位值），
+    //    我们包出来的填的是真长度 —— 字节当然不一样。
+    //    ⭐ 要比的是**内容**（PCM 一模一样），那才是"头写对了"的意思。
+    let same_pcm = brain_device::wav::pcm16(&rebuilt).map(|(s, _, _)| s) == Ok(samples.clone());
+    println!("   PCM 内容{}", if same_pcm { "一模一样 ✓" } else { "⛔ 对不上" });
+    println!();
+
+    let data_uri = format!("data:audio/wav;base64,{}", b64::encode(&rebuilt));
 
     let model = "qwen3-asr-flash";
     let native = ctx.native_url("/services/aigc/multimodal-generation/generation");
@@ -849,6 +874,13 @@ fn measure_asr(ctx: &Ctx) -> Verdict {
             ));
             v.notes.push(format!("   原样：{}", truncate(p.body.trim(), 200)));
         }
+    }
+    if v.got {
+        v.notes.push(
+            "⭐⭐ 而且这条是**闭环**的：那段 wav 是**我们自己拆开再包回去**的 \
+             ⇒ **「浏览器发裸 PCM、服务端套 WAV 头」这条路是通的**（⛔ 不需要 ffmpeg/opus）"
+                .into(),
+        );
     }
     if !v.got {
         if probes.iter().any(|p| p.endpoint_missing()) {
