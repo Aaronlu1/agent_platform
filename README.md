@@ -147,6 +147,7 @@ make measure WHAT=tts              # 只量某一个（image / tts / latency / a
 | 文档 | 是什么 |
 |---|---|
 | ⭐ [**大脑-方案.md**](docs/大脑-方案.md) | **待确认的方案**：住在哪 · 边界画在哪 · 怎么验（确认后进 `cmemory/`） |
+| ⭐ [**实时语音-方案.md**](docs/实时语音-方案.md) | **待确认的方案**：WebSocket 那条路（realtime 语音）· 三条路 · 建议的顺序 |
 
 ## 三条规矩（从 `radxa_platform` 继承来的）
 
