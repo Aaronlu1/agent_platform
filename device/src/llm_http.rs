@@ -80,12 +80,16 @@ impl Config {
 
 // ─────────────────────────── 传输层 ───────────────────────────
 
-/// 把一句请求发出去，并把响应**按行**交回来。
+/// 发一个 POST，把响应**按行**交回来。
 ///
 /// ⭐ **抽成 trait 是为了可测**：测试塞一个"重放录制好的 SSE"的实现进去，
 ///    于是整个客户端**不联网、不用密钥**就能验（同 `fake` 那个路子）。
+///
+/// ⚠️ 名字是 `post_lines` 不是 `post_sse` —— 因为它**不止给 SSE 用**：
+///    `examples/measure.rs` 拿它打**任意**端点和**任意**请求体
+///    （量 TTS、量图片输入那些都靠它）。⛔ 它只管"发出去、把回来的行给我"。
 pub trait Transport {
-    fn post_sse(
+    fn post_lines(
         &self,
         url: &str,
         headers: &[(&str, String)],
@@ -108,7 +112,7 @@ impl Default for CurlTransport {
 }
 
 impl Transport for CurlTransport {
-    fn post_sse(
+    fn post_lines(
         &self,
         url: &str,
         headers: &[(&str, String)],
@@ -320,7 +324,7 @@ impl<T: Transport> Llm for LlmHttp<T> {
                     }
                 }
             };
-            self.transport.post_sse(&url, &headers, &body, &mut on_line)
+            self.transport.post_lines(&url, &headers, &body, &mut on_line)
         };
 
         match posted {
@@ -580,7 +584,7 @@ mod tests {
     }
 
     impl Transport for Replay {
-        fn post_sse(
+        fn post_lines(
             &self,
             _url: &str,
             headers: &[(&str, String)],

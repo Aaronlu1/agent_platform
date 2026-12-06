@@ -74,6 +74,13 @@ chat:
 live:
 	@cargo run -q -p brain-device --example live_chat
 
+# ⭐ 量三个数（决定语音走甲还是走乙）—— ⚠️ 同样会花钱，也**不在 make check 里**。
+# ⚠️ 没额度时它量不出结论，但**会自己认这个错**（⛔ 不甩一屏红让人以为处处都坏）。
+measure:
+	@cargo run -q -p brain-device --example measure -- $(or $(WHAT),all)
+
+.PHONY: measure
+
 layers:
 	@sh tools/check-layers.sh
 

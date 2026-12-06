@@ -62,8 +62,16 @@ make chat              # ⭐ 终端对话
 
 ```bash
 export DASHSCOPE_API_KEY='…'      # ⛔ 只放环境变量，别写进任何进库的文件
-make live                          # 端点+模型都能用环境变量盖：LLM_BASE_URL=… LLM_MODEL=… make live
+make live                          # 一次真对话（验鉴权 + 流式 + 工具调用）
+make measure                       # ⭐ 量三个数：图片输入 / TTS 端点 / 拼装式延时
+make measure WHAT=tts              # 只量某一个（image / tts / latency / all）
 ```
+
+⭐ **`make measure` 的一个设计**：它**分得清失败的方式** ——
+`404` = 端点不存在（**这条路直接划掉**）· `403 Unpurchased` = 路径对但没额度（**推不出传法对错**）。
+⚠️ 所以**没额度的时候它也能出结论**，而且会**明说"这次没量到"**，⛔ 不甩一屏红让人以为处处都坏。
+
+端点、模型清单、还差哪几个数 → [cmemory/03-模型与端点](cmemory/03-模型与端点.md)。
 
 ⚠️ 两种错**形状不一样**：`401` = **key 不对** · `403 AccessDenied.Unpurchased` = **key 对但没额度**
 （没充值 / 没领免费额度 / 没实名认证 —— 见 [cmemory/02](cmemory/02-密钥与安全.md)）。
