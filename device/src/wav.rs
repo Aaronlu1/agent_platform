@@ -141,7 +141,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
 pub fn pcm16(bytes: &[u8]) -> Result<(Vec<i16>, u32, u16), String> {
     let p = parse(bytes)?;
     let raw = &bytes[p.data.clone()];
-    // ⚠️ 末尾半个采样（奇数长度）**丢掉** —— 那不是一个完整的 16 位采�样，
+    // ⚠️ 末尾半个采样（奇数长度）**丢掉** —— 那不是一个完整的 16 位采样，
     //    硬凑会读出一个噪声点（而且它只可能出现在文件被截断时）
     let samples = raw.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
     Ok((samples, p.sample_rate, p.channels))
