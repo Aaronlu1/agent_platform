@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use brain_core::port::{Body, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec, Voice};
+use brain_core::port::{Body, Ear, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec, Voice};
 use brain_core::prompt::{system_prompt, Persona};
 use brain_core::{tools, Brain, TurnReport};
 use brain_device::json::{self, Json};
@@ -44,6 +44,8 @@ pub struct App<L: Llm, B: Body, N: Notebook = NoNotebook> {
     ///    ⭐ 而且 `None` 是**合法状态**（假大脑模式下没嗓子）——
     ///    那时页面**不给**播放器，而不是给一个点了报错的按钮。
     voice: Option<Arc<dyn Voice + Send + Sync>>,
+    /// ⭐ **耳朵**（语音 → 文本）。同 [`App::voice`]，也是可选的。
+    ear: Option<Arc<dyn Ear + Send + Sync>>,
 }
 
 impl<L: Llm, B: Body> App<L, B, NoNotebook> {
@@ -67,6 +69,12 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
     /// 那时页面**不显示**播放器（⛔ 不给一个点了报错的按钮）。
     pub fn with_voice(mut self, voice: Arc<dyn Voice + Send + Sync>) -> Self {
         self.voice = Some(voice);
+        self
+    }
+
+    /// ⭐ 配一只耳朵（语音 → 文本）。不给就**不显示**录音按钮。
+    pub fn with_ear(mut self, ear: Arc<dyn Ear + Send + Sync>) -> Self {
+        self.ear = Some(ear);
         self
     }
 
@@ -127,6 +135,7 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             ("POST", "/chat") => self.chat_form(req),
             ("POST", "/api/chat") => self.chat_json(req),
             ("POST", "/learn") => self.learn_form(req),
+            ("POST", "/listen") => self.listen(req),
             ("GET", _) => Response::not_found(),
             ("POST", _) => Response::not_found(),
             _ => Response::text(405, "只支持 GET 和 POST\n"),
@@ -164,6 +173,70 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         match self.say(&text) {
             Ok(_) => self.page(None),
             Err(why) => self.page(Some((true, why))),
+        }
+    }
+
+    /// ⭐⭐ **听**：浏览器发来一段**裸 PCM** → 套成 wav → ASR → **然后照常走一轮对话**。
+    ///
+    /// ⚠️ 为什么收**裸 PCM**：见 [`MIC_HTML`] 那段（那样**不用转码**）。
+    /// ⚠️ 为什么走**表单（base64）而不是二进制体**：`Request.body` 是**文本** ——
+    ///    这个服务只收表单和 JSON。base64 和我们**发给 ASR 的表示是同一种**，
+    ///    所以两头一致、不用为它开一条二进制通道。
+    ///    ⭐ 真要收文件上传时再改（那时才值得动）。
+    fn listen(&self, req: &Request) -> Response {
+        let Some(ear) = &self.ear else {
+            return Response::json(503, json_err("这台没配耳朵（加 --live 才有）"));
+        };
+
+        let Some(rate) = form_get(&req.body, "rate").and_then(|r| r.trim().parse::<u32>().ok()) else {
+            return Response::json(400, json_err("rate 不对（要一个整数采样率）"));
+        };
+        if !(4000..=192_000).contains(&rate) {
+            return Response::json(400, json_err("rate 超出 4000..192000"));
+        }
+
+        let Some(b64) = form_get(&req.body, "pcm") else {
+            return Response::json(400, json_err("缺少 pcm"));
+        };
+        let pcm = match brain_device::b64::decode(&b64) {
+            Ok(v) => v,
+            Err(why) => return Response::json(400, json_err(&format!("pcm 不是合法 base64：{why}"))),
+        };
+        // ⚠️ 16 位采样 ⇒ 字节数必须是**偶数**。奇数说明传坏了，
+        //    ⛔ 别硬凑（凑出来的症状是"识别成一堆噪声"，看着像模型的问题）
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Response::json(400, json_err("pcm 长度不对（要是偶数个字节）"));
+        }
+        let samples: Vec<i16> = pcm.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+        // ⭐ **就在这里套头** —— 浏览器发裸的，我们知道格式
+        let wav = brain_device::wav::from_pcm16(&samples, rate, 1);
+
+        let heard = match ear.hear(&wav) {
+            Ok(h) => h,
+            // ⚠️ 听不清就**说清是哪一步**（是我们套的头不对，还是模型那边的问题）
+            Err(why) => return Response::json(502, json_err(&format!("没听清：{why}"))),
+        };
+
+        match self.say(&heard.text) {
+            Ok(report) => Response::json(
+                200,
+                json::write(&Json::Obj(vec![
+                    ("heard".to_string(), Json::str(heard.text)),
+                    // ⭐ 模型白送的语种和情绪，也回给页面（用不用随它）
+                    ("language".to_string(), opt_str(heard.language)),
+                    ("emotion".to_string(), opt_str(heard.emotion)),
+                    ("reply".to_string(), Json::str(report.reply)),
+                    (
+                        "intents".to_string(),
+                        Json::Arr(report.intents.iter().map(|i| Json::str(intent_text(i))).collect()),
+                    ),
+                    (
+                        "refused".to_string(),
+                        Json::Arr(report.refused.iter().map(|r| Json::str(r.clone())).collect()),
+                    ),
+                ])),
+            ),
+            Err(why) => Response::json(502, json_err(&why)),
         }
     }
 
@@ -301,7 +374,29 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
              这里放的是<b>长资料</b>。</p></details>"
         );
 
-        Response::html(200, format!("{PAGE_HEAD}{log}{did}{flash_html}{learn}{PAGE_TAIL}"))
+        // ⛔ 没配耳朵时**不给录音按钮** —— 不给一个点了报错的按钮（同播放器那条）
+        let mic = if self.ear.is_some() { MIC_HTML } else { "" };
+
+        Response::html(
+            200,
+            format!("{PAGE_HEAD}{log}{PAGE_AFTER_LOG}{flash_html}{did}{learn}{PAGE_FORM}{mic}{PAGE_END}"),
+        )
+    }
+}
+
+/// 一个只有 error 的 JSON 响应体。
+fn json_err(msg: &str) -> String {
+    json::write(&Json::Obj(vec![("error".to_string(), Json::str(msg.to_string()))]))
+}
+
+/// `Option<String>` → JSON（`None` 就是 `null`）。
+///
+/// ⚠️ 用 `null` 而不是空串 —— 空串是"识别出来是空的"，`null` 是"模型没给这一样"。
+///    这两件事不一样，⛔ 别混。
+fn opt_str(v: Option<String>) -> Json {
+    match v {
+        Some(s) => Json::str(s),
+        None => Json::Null,
     }
 }
 
@@ -310,7 +405,7 @@ fn build_app<L: Llm, B: Body, N: Notebook>(persona: Persona, llm: L, body: B, no
     let tools = tools::enabled(persona.can_move);
     let prompt = system_prompt(&persona, &body.state(), &tools, &[]);
     let brain = Brain::new(llm, body, prompt).with_tools(tools.clone()).with_notebook(notebook);
-    App { persona, tools, state: Mutex::new(State { brain, last: None }), voice: None }
+    App { persona, tools, state: Mutex::new(State { brain, last: None }), voice: None, ear: None }
 }
 
 /// 把意图说成人话 —— ⛔ 意图是给机器的，页面上要说人话。
@@ -347,6 +442,9 @@ h1{font-size:1.05rem;margin:0 0 .25rem;font-weight:600}
 .empty,.did,.no,.err{color:#8b93a1;font-size:.82rem}
 .ok{color:#8fd48f;font-size:.85rem;margin:.4rem 0}
 audio{display:block;margin-top:.4rem;height:2rem;max-width:100%}
+.microw{display:flex;align-items:center;gap:.6rem;margin-top:.5rem}
+#mic{background:#2b3341}
+#mic:disabled{opacity:.5;cursor:default}
 .learn{margin:1rem 0;max-width:46rem}
 .learn summary{cursor:pointer;color:#8b93a1;font-size:.85rem}
 .learn form{display:flex;flex-direction:column;gap:.4rem;margin-top:.5rem}
@@ -364,12 +462,100 @@ button{padding:.6rem 1rem;border-radius:.5rem;border:0;background:#3b6ef0;color:
 <p class="meta">说一句，它会想、然后（能的话）动。 · <a href="/prompt">看它看到的提示词</a></p>
 <div class="log">"#;
 
-const PAGE_TAIL: &str = r#"</div>
-<form method="post" action="/chat" autocomplete="off">
+const PAGE_AFTER_LOG: &str = "</div>\n";
+
+const PAGE_FORM: &str = r#"<form method="post" action="/chat" autocomplete="off">
   <input name="message" autofocus placeholder="说点什么…">
   <button>发送</button>
 </form>
-</body></html>
+"#;
+
+const PAGE_END: &str = "</body></html>\n";
+
+/// ⭐ **录音那一小块**。
+///
+/// ## ⚠️ 这是本工程**唯一**一处 JS —— 而且不是偷懒
+///
+/// 浏览器录音**没有 HTML-only 的做法**：`getUserMedia` 和 `AudioContext`
+/// 只能在 JS 里调。⛔ 不是"为了好看"引的 JS（那正是我们一直拒绝的）。
+///
+/// ## ⭐ 它为什么发**裸 PCM**（⛔ 不是 `MediaRecorder` 的 webm）
+///
+/// | | 拿到什么 | 要不要转码 |
+/// |---|---|---|
+/// | `MediaRecorder` | webm/opus | ⚠️ 要 —— 而这台机器上**连 ffmpeg 都没有** |
+/// | **`AudioContext`** | ⭐ **裸 PCM** | ⭐ **不要** —— 服务端套 44 字节的头就是 wav |
+///
+/// ⇒ 所以这里走第二条。🧪 那条路**闭环验过**（见 `device::wav` 和 `cmemory/03`）。
+///
+/// ## ⚠️ 两个"我知道它不完美"的地方
+///
+/// - `createScriptProcessor` **已废弃**，但所有现役浏览器都还支持，
+///   而且**不需要再加载一个 worklet 模块文件**。自家用够了。
+/// - 录音**上限 30 秒** —— 再长请求体就太大了（而且说话也不用那么长）。
+const MIC_HTML: &str = r#"<div class="microw">
+<button type="button" id="mic">🎤 说一句</button>
+<span id="micnote" class="hint"></span>
+</div>
+<script>
+(function () {
+  const btn = document.getElementById('mic'), note = document.getElementById('micnote');
+  const MAX_S = 30;
+  if (!navigator.mediaDevices || !window.AudioContext) {
+    btn.disabled = true; note.textContent = '这个浏览器不支持录音'; return;
+  }
+  let rec = null;
+  btn.onclick = async () => {
+    if (rec) { stop(); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const ctx = new AudioContext();
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const chunks = [];
+      proc.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      const src = ctx.createMediaStreamSource(stream);
+      src.connect(proc); proc.connect(ctx.destination);
+      rec = {stream, ctx, proc, src, chunks, rate: ctx.sampleRate, t: Date.now()};
+      btn.textContent = '⏹ 正在听…（点一下停）';
+      note.textContent = '';
+      rec.timer = setInterval(() => {
+        const s = (Date.now() - rec.t) / 1000;
+        if (s >= MAX_S) { stop(); } else { note.textContent = s.toFixed(0) + ' 秒'; }
+      }, 200);
+    } catch (e) { note.textContent = '⛔ 开不了麦克风：' + e.message; }
+  };
+  function stop() {
+    const r = rec; rec = null;
+    clearInterval(r.timer);
+    btn.textContent = '🎤 说一句';
+    r.proc.disconnect(); r.src.disconnect();
+    r.stream.getTracks().forEach(t => t.stop());
+    r.ctx.close();
+    let n = 0; r.chunks.forEach(c => n += c.length);
+    if (n < r.rate * 0.3) { note.textContent = '太短了，再多说一点'; return; }
+    const pcm = new Int16Array(n);
+    let i = 0;
+    for (const c of r.chunks) for (const x of c) {
+      const s = Math.max(-1, Math.min(1, x));
+      pcm[i++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    const bytes = new Uint8Array(pcm.buffer);
+    let bin = '';
+    for (let j = 0; j < bytes.length; j += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(j, j + 0x8000));
+    }
+    note.textContent = '在想…';
+    fetch('/listen', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'rate=' + r.rate + '&pcm=' + encodeURIComponent(btoa(bin))
+    }).then(res => res.json()).then(j => {
+      if (j.error) { note.textContent = '⛔ ' + j.error; return; }
+      location.href = '/';
+    }).catch(e => { note.textContent = '⛔ ' + e; });
+  }
+})();
+</script>
 "#;
 
 #[cfg(test)]

@@ -317,6 +317,42 @@ impl Voice for NoVoice {
     }
 }
 
+/// 听出来的一句话（+ 模型白送的几样）。
+///
+/// ⚠️ `language` / `emotion` **可能有**也可能没有 —— 它们是模型给的**附赠**，
+///    ⛔ 不是我们要求的，所以**按可选处理**（别当成一定有）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Heard {
+    pub text: String,
+    /// 语种（比如 `zh`）。
+    pub language: Option<String>,
+    /// ⭐ **情绪**（比如 `neutral` / `surprised`）—— 机器人可以照着换表情。
+    pub emotion: Option<String>,
+}
+
+/// ⭐ **接口⑤：耳朵**（语音 → 文本）。
+///
+/// ⚠️ 和 [`Voice`] 是一对：一个出、一个进。
+///    它们**都不在 `Llm` 里** —— 因为量过：语音那条路**走的端点和对话不一样**
+///    （见 `cmemory/03-模型与端点.md`）。
+///
+/// ⚠️ 参数是**整段 wav 的字节**（⛔ 不是路径、也不是流）—— 我们这条路是
+///    "说完一段、整段发过去"，不是边说边识别。
+///    ⭐ 真要做流式，那是**另一件事**（`qwen3-asr-flash-realtime`，走 WebSocket）。
+pub trait Ear {
+    fn hear(&self, wav: &[u8]) -> Result<Heard, String>;
+}
+
+/// ⛔ **没配耳朵时的占位** —— 照样**不静默成功**：听不了就明确说"没配"。
+#[derive(Debug, Default)]
+pub struct NoEar;
+
+impl Ear for NoEar {
+    fn hear(&self, _wav: &[u8]) -> Result<Heard, String> {
+        Err("没配耳朵 —— 听不了".to_string())
+    }
+}
+
 /// 一条查到的东西。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {

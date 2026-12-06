@@ -161,6 +161,18 @@ fn run() -> i32 {
                         app
                     }
                 };
+                // ⭐ **耳朵** —— 同一条命：起不来不该拖着整个服务一起倒
+                let app = match brain_device::AsrHttp::from_env(CurlTransport::default()) {
+                    Ok(a) => {
+                        println!("⭐ 耳朵：{} —— 网页上能按🎤说话（浏览器录裸 PCM、服务端套 WAV 头）", a.model());
+                        app.with_ear(Arc::new(a))
+                    }
+                    Err(why) => {
+                        eprintln!("⚠️ 起不了耳朵：{why}");
+                        eprintln!("   （浏览器里就没有🎤了）");
+                        app
+                    }
+                };
                 println!();
                 run_app(Arc::new(app), mode)
             }

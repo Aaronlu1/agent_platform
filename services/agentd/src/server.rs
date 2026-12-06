@@ -22,7 +22,15 @@ use crate::app::App;
 use crate::http::{parse_request, render, Response};
 
 /// 请求体上限 —— ⛔ 别让一个超大的 POST 把内存吃光。
-const MAX_BODY: usize = 256 * 1024;
+///
+/// ⚠️ 它要放得下**一段录音**：48 kHz 单声道 16 位 = 96 KB/s，
+///    编成 base64 再 ×1.33 ⇒ 30 秒约 **3.8 MB**。
+///    原来是 256 KB —— 那只够 **2.7 秒**，而且症状是"说了半句话它没反应"
+///    （客户端会看到连接被断，而**看起来像网络问题**）。
+///
+/// ⚠️ 放到 16 MB 是因为这个服务**只听 127.0.0.1、单用户、没有登录** ——
+///    ⛔ 要是哪天开给局域网了，这个数要跟着一起想。
+const MAX_BODY: usize = 16 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn serve<L, B, N>(app: Arc<App<L, B, N>>, host: &str, port: u16) -> Result<(), String>

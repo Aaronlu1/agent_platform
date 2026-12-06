@@ -253,6 +253,17 @@ pub fn html_escape(s: &str) -> String {
     out
 }
 
+/// ⚠️ 只给判据用：借 `brain-device` 的 base64（agentd 自己不实现 base64）。
+#[cfg(test)]
+fn b64_encode_for_test(bytes: &[u8]) -> String {
+    brain_device::b64::encode(bytes)
+}
+
+#[cfg(test)]
+fn decode_b64(s: &str) -> Vec<u8> {
+    brain_device::b64::decode(s).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +354,25 @@ mod tests {
         for case in ["你好，世界！", "a b&c=d?e#f", "往前走两步", "", "100%", "emoji😀"] {
             assert_eq!(url_decode(&url_encode(case)), case, "转一圈对不上：{case:?}");
         }
+    }
+
+    #[test]
+    fn base64_经过表单编码还能原样解回来() {
+        // ⚠️⚠️ 这条盯的是**录音上传**那条路：浏览器把 PCM 编成 base64 塞进表单，
+        //     服务端要用 `form_get` 解回来。
+        //     ⛔ base64 里有 `+ / =` 三个字符 —— 而表单解码会把**裸 `+` 变成空格**！
+        //     ⇒ 编码那边必须把 `+` 编成 `%2B`（`url_encode` 和浏览器的
+        //       `encodeURIComponent` 都这么做 ✓），不然**音频会被悄悄改坏**，
+        //       而症状是"识别出来是乱码"——看起来像模型的问题。
+        let raw: Vec<u8> = (0..=255u8).collect(); // 覆盖到 0x2B('+') 0x2F('/') 0x3D('=')
+        let b64 = b64_encode_for_test(&raw);
+
+        let body = format!("rate=48000&pcm={}", url_encode(&b64));
+        let back = form_get(&body, "pcm").unwrap();
+
+        assert_eq!(back, b64, "base64 被改坏了");
+        // 而且解出来要和原来一模一样
+        assert_eq!(decode_b64(&back), raw, "音频字节对不上");
     }
 
     #[test]

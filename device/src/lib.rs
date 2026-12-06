@@ -9,12 +9,14 @@
 //! | [`notes`] | [`brain_core::port::Notebook`] | ⭐ **落盘的笔记本**（长期记忆 + 知识库） |
 //! | [`tts`] | [`brain_core::port::Voice`] | ⭐ **嗓子**（文本 → wav；走 TTS 原生端点 + 下载） |
 //! | [`wav`] | —— | ⭐ **最小 WAV 读写** —— 让"浏览器发裸 PCM"这条路**不需要转码** |
+//! | [`asr`] | [`brain_core::port::Ear`] | ⭐ **耳朵**（wav → 文本；顺带带出语种和情绪） |
 //!
 //! ⚠️ 小脑那一侧（[`brain_core::port::Body`] 的真实现）还没写 —— 要等 `radxa_platform` 的动作层。
 //!
 //! ⛔ 这一层会出现 core 里**不许**出现的东西：JSON · HTTP · TLS · API Key · 串口 · **文件**。
 //!    它们全是"外部世界的事实"，属于实现。
 
+pub mod asr;
 pub mod b64;
 pub mod fake;
 pub mod json;
@@ -23,6 +25,7 @@ pub mod notes;
 pub mod tts;
 pub mod wav;
 
+pub use asr::AsrHttp;
 pub use fake::{FakeBody, FakeLlm};
 pub use llm_http::{Config, CurlTransport, LlmHttp};
 pub use notes::FileNotebook;
