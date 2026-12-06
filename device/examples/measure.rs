@@ -1,10 +1,11 @@
 //! ⭐ **量三个数** —— 决定「语音那条路走甲（一站式）还是走乙（拼装式）」。
 //!
 //! ```text
+//! measure models    ⭐ 这个 key 到底能用哪些模型（逐个探，⚠️ 慢、花一点额度）
 //! measure image     ① omni 走 HTTP 带图片：几种传法哪个通
 //! measure tts       ② TTS 走 HTTP 出不出音频：几种端点形状哪个通
 //! measure latency   ③ 拼装式的端到端延时（omni 出文本 + TTS 出语音）
-//! measure all
+//! measure all       ① ② ③（⛔ 不含 models —— 那条慢且花额度）
 //! ```
 //!
 //! ⚠️ **会花钱 / 用额度**，所以 ⛔ 不在 `make check` 里。
@@ -38,6 +39,16 @@ use brain_device::{CurlTransport, LlmHttp};
 
 /// 响应体最多留这么多（够看清是什么，⛔ 不把一坨音频打进终端）。
 const SNIPPET_MAX: usize = 700;
+
+/// 清点模型时，**每个之间歇多久**。
+///
+/// ⚠️⚠️ 🧪 2026-12-06 栽过：不歇、连着快打 ⇒ 撞 429，
+///     而 429 被读成"这个模型不能用" —— **一个由探测方式造成的假象**。
+const THROTTLE_MS: u64 = 250;
+/// 撞了限流重试几次。
+const RETRY: usize = 2;
+/// 重试前等多久（限流要等得比节流久）。
+const RETRY_WAIT_MS: u64 = 2000;
 
 /// 内置的测试图：一张 **16×16 的 PNG**。
 ///
@@ -117,13 +128,15 @@ fn main() -> ExitCode {
         "image" => verdicts.push(measure_image(&ctx)),
         "tts" => verdicts.push(measure_tts(&ctx)),
         "latency" => verdicts.push(measure_latency(&ctx)),
+        // ⚠️ 这条**不进 `all`** —— 它要逐个探一百多个模型，慢且会花一点额度。
+        "models" => verdicts.push(measure_models(&ctx)),
         "all" => {
             verdicts.push(measure_image(&ctx));
             verdicts.push(measure_tts(&ctx));
             verdicts.push(measure_latency(&ctx));
         }
         other => {
-            eprintln!("⛔ 不认识的子命令 {other}（可选：image / tts / latency / all）");
+            eprintln!("⛔ 不认识的子命令 {other}（可选：models / image / tts / latency / all）");
             return ExitCode::from(2);
         }
     }
@@ -196,6 +209,39 @@ impl Ctx {
     fn native_url(&self, path: &str) -> String {
         let b = self.base.trim_end_matches('/').replace("/compatible-mode/v1", "/api/v1");
         format!("{b}{path}")
+    }
+
+    /// GET 一个路径，返回响应体。
+    ///
+    /// ⚠️ `Transport` 只有 POST，而 `/models` 是 GET ⇒ 这儿自己起一个 curl。
+    /// ⛔ 密钥**同样不进 argv**（走 0600 配置，用完即删）—— 这条纪律不分 GET/POST。
+    fn get(&self, url: &str) -> Result<String, String> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!("agp-get-{}.conf", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+        let conf = format!(
+            "silent\nshow-error\nmax-time = 60\nurl = \"{url}\"\nheader = \"Authorization: Bearer {}\"\n",
+            self.key
+        );
+        f.write_all(conf.as_bytes()).map_err(|e| format!("写配置失败：{e}"))?;
+        drop(f);
+
+        let out = std::process::Command::new("curl").arg("--config").arg(&path).output();
+        let _ = std::fs::remove_file(&path);
+
+        let out = out.map_err(|e| format!("起不了 curl：{e}"))?;
+        if !out.status.success() {
+            return Err(format!("GET 失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 }
 
@@ -564,6 +610,182 @@ fn measure_tts(ctx: &Ctx) -> Verdict {
     } else if probes.iter().any(|p| p.is_no_quota()) {
         v.notes.push("⚠️ 还有 Unpurchased ⇒ 那几条的形状对不对**还没轮到验**".into());
     }
+    v
+}
+
+// ─────────────────────────── ④ 清点可用模型 ───────────────────────────
+
+/// 一个模型对这个 key 来说处于什么状态。
+///
+/// ⚠️⚠️ **这几档必须分开** —— 🧪 2026-12-06 栽过一次：
+///    一开始只分"能不能用 / 有没有额度"两档，于是把**限流**、**没开通**、
+///    **端点不对口**全揉进了一档，报出一个**看起来像结论的假结论**
+///    （"73 个有权限但端点不对口" —— 其实里面大半是我自己探得太密撞的 429）。
+///    ⭐ 同上游那条：**检查器自己会说谎** ⇒ 档要分够细，而且**负向要验**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelState {
+    /// ✅ 调通了。
+    Works,
+    /// ⛔ **没额度**（`AccessDenied.Unpurchased`）—— 充值 / 领免费额度能解。
+    NoQuota,
+    /// ⛔ **没开通 / 没权限**（`access_denied`）—— ⚠️ 和"没额度"**不是一回事**。
+    NoAccess,
+    /// ⛔ **产品没单独开通**（`The product is not activated`）。
+    NotActivated,
+    /// ⏳ **限流**（429 `limit_requests`）—— ⚠️ **这是我探得太密**，不是它的状态。
+    RateLimited,
+    /// ❓ 没这个模型。
+    NoSuchModel,
+    /// 🟡 别的（真·形状不对口：图片 / embedding / 语音走别的端点）。
+    EndpointMismatch,
+}
+
+impl ModelState {
+    fn mark(&self) -> &'static str {
+        match self {
+            ModelState::Works => "✅",
+            ModelState::NoQuota | ModelState::NoAccess | ModelState::NotActivated => "⛔",
+            ModelState::RateLimited => "⏳",
+            ModelState::NoSuchModel => "❓",
+            ModelState::EndpointMismatch => "🟡",
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            ModelState::Works => "能用",
+            ModelState::NoQuota => "没额度",
+            ModelState::NoAccess => "没开通（access_denied）",
+            ModelState::NotActivated => "产品没单独开通",
+            ModelState::RateLimited => "限流（429）—— 是探太密，不是它的状态",
+            ModelState::NoSuchModel => "没这个模型",
+            ModelState::EndpointMismatch => "端点不对口（图片/向量/语音那些）",
+        }
+    }
+    /// ⏳ 限流是**要重试**的，不是结论。
+    fn worth_retry(&self) -> bool {
+        matches!(self, ModelState::RateLimited)
+    }
+}
+
+/// 把一次回话分成档。
+///
+/// ⚠️ **顺序要紧**：先认最具体的码，最后才落到"别的"。
+fn classify(p: &Probe) -> ModelState {
+    if p.err.is_none() {
+        return ModelState::Works;
+    }
+    let b = &p.body;
+    if b.contains("model_not_found") || b.contains("Model not exist") {
+        ModelState::NoSuchModel
+    } else if b.contains("Unpurchased") {
+        ModelState::NoQuota
+    } else if b.contains("limit_requests") || b.contains("rate limit") {
+        ModelState::RateLimited
+    } else if b.contains("not activated") {
+        ModelState::NotActivated
+    } else if b.contains("access_denied") || b.contains("Access denied") {
+        ModelState::NoAccess
+    } else {
+        ModelState::EndpointMismatch
+    }
+}
+
+fn measure_models(ctx: &Ctx) -> Verdict {
+    const TITLE: &str = "④ 这个 key 能用哪些模型";
+    println!("═══ {TITLE} ═══");
+
+    let raw = match ctx.get(&ctx.url("/models")) {
+        Ok(v) => v,
+        Err(why) => {
+            let mut v = Verdict::new(TITLE);
+            v.notes.push(format!("⛔ 拉不到模型清单：{why}"));
+            return v;
+        }
+    };
+    let Ok(list) = brain_device::json::parse(&raw) else {
+        let mut v = Verdict::new(TITLE);
+        v.notes.push("⛔ 清单不是合法 JSON".into());
+        return v;
+    };
+    let mut ids: Vec<String> = list
+        .get("data")
+        .and_then(brain_device::json::Json::as_arr)
+        .map(|a| a.iter().filter_map(|m| m.get("id").and_then(brain_device::json::Json::as_str)).map(str::to_string).collect())
+        .unwrap_or_default();
+    ids.sort();
+
+    println!("   清单里 {} 个模型 —— 逐个探（⚠️ 每个之间歇 {THROTTLE_MS} ms，免得撞限流）\n", ids.len());
+
+    let mut got_any = false;
+    let mut tally: Vec<(ModelState, Vec<String>)> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        // ⚠️⚠️ **必须歇** —— 🧪 不歇的话会撞 429，
+        //     而 429 会被读成"这个模型不能用" —— **一个由探测方式造成的假象**。
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(THROTTLE_MS));
+        }
+
+        let mut st = ModelState::EndpointMismatch;
+        let mut ms = 0;
+        for attempt in 0..=RETRY {
+            // ⚠️ max_tokens=1 + 一个字 —— 只为了问"我能用你吗"，⛔ 不浪费额度
+            let body = format!(
+                r#"{{"model":"{id}","max_tokens":1,"messages":[{{"role":"user","content":"1"}}]}}"#
+            );
+            let p = ctx.post("", &ctx.url("/chat/completions"), &body);
+            st = classify(&p);
+            ms = p.elapsed_ms;
+            if st.worth_retry() && attempt < RETRY {
+                // ⏳ 限流 ⇒ 等久一点再来（⛔ 别把它当结论）
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAIT_MS));
+                continue;
+            }
+            break;
+        }
+
+        if matches!(st, ModelState::Works | ModelState::EndpointMismatch) {
+            got_any = true;
+        }
+        println!("   {} {:<46} {:>6} ms", st.mark(), id, ms);
+        match tally.iter_mut().find(|(s, _)| *s == st) {
+            Some((_, v)) => v.push(id.clone()),
+            None => tally.push((st, vec![id.clone()])),
+        }
+    }
+
+    let mut v = Verdict::new(TITLE);
+    v.got = got_any;
+    println!();
+
+    // 按状态归拢 —— 顺序固定，读起来才顺
+    for st in [
+        ModelState::Works,
+        ModelState::EndpointMismatch,
+        ModelState::NoQuota,
+        ModelState::NoAccess,
+        ModelState::NotActivated,
+        ModelState::RateLimited,
+        ModelState::NoSuchModel,
+    ] {
+        if let Some((_, list)) = tally.iter().find(|(s, _)| *s == st) {
+            if list.is_empty() {
+                continue;
+            }
+            v.notes.push(format!("{} **{}** —— {} 个：", st.mark(), st.label(), list.len()));
+            for m in list {
+                v.notes.push(format!("     · {m}"));
+            }
+        }
+    }
+    let rate_limited = tally.iter().find(|(s, _)| *s == ModelState::RateLimited).map(|(_, v)| v.len()).unwrap_or(0);
+    if rate_limited > 0 {
+        v.notes.push(format!(
+            "⚠️ 有 {rate_limited} 个是 ⏳ 限流 —— ⭐ **那不是它们的状态，是我探得太密**；\
+             重跑一次（或者把 THROTTLE_MS 调大）"
+        ));
+    }
+    v.notes.push("🟡 那些是**真·端点不对口**（图片生成 / embedding / 语音本来就不走 /chat/completions）".into());
+    v.notes.push("⛔ 「没额度」和「没开通」是**两回事** —— 前者充值/领免费额度能解，后者要在控制台单独开通".into());
     v
 }
 
