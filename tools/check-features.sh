@@ -17,6 +17,11 @@
 #   ③ ⛔ **不用管道进 while** —— 那是子 shell，`bad` 加不出去、退出码就废了
 #      （🧪 第一版就是这么写的，看着对、其实永远退 0）
 #
+#   🧪 2026-12-08 又抓到一次：往 `app.rs` 里插了一个方法 + 文档注释，
+#      **把上面那个 `#[allow(dead_code)]` 顶到了别的函数头上** ⇒
+#      "拿掉 web" 那一半立刻报「method `stats` is never used」。
+#      ⭐ 属性 / 文档注释的顺序**会改它挂在谁身上** —— 这条只有**编另一半**才看得见。
+#
 # 用法：  sh tools/check-features.sh
 #         sh tools/check-features.sh -v     # 把每个组合的输出也打出来
 

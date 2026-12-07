@@ -15,9 +15,10 @@
 //!    直接用 `Brain` + `FileNotebook` 反而更好 —— 验的就该是这两层。
 
 use brain_core::port::{Body, Notebook, Role, Value};
-use brain_core::prompt::{briefing, Persona};
+use brain_core::prompt::briefing;
+use brain_device::xiaoxiaobai_persona;
 use brain_core::Brain;
-use brain_device::fake::xiaoxiaobai;
+use brain_device::xiaoxiaobai;
 use brain_device::{FakeBody, FakeLlm, FileNotebook};
 
 /// 一个临时路径（用完自己删）。
@@ -45,7 +46,7 @@ impl Drop for Tmp {
 /// 组装一轮：提示词按**现在的记忆**拼（这正是每一轮要做的事）。
 fn prompt_for(brain: &Brain<FakeLlm, FakeBody, FileNotebook>) -> String {
     let memories = brain.notebook().memories().unwrap();
-    briefing(&Persona::default(), &brain.body().state(), &xiaoxiaobai(), true, &memories).system
+    briefing(&xiaoxiaobai_persona(), &brain.body().state(), &xiaoxiaobai(), true, &memories).system
 }
 
 #[test]
@@ -53,7 +54,7 @@ fn 说给它听_它就记下来_下一轮自己带上() {
     let tmp = Tmp::new("remember");
     let nb = FileNotebook::open(&tmp.0).unwrap();
     let body = FakeBody::new();
-    let b = briefing(&Persona::default(), &body.state(), &xiaoxiaobai(), true, &nb.memories().unwrap());
+    let b = briefing(&xiaoxiaobai_persona(), &body.state(), &xiaoxiaobai(), true, &nb.memories().unwrap());
 
     // 假大脑"决定"要记下来 —— 真笔记本真的会存
     let llm = FakeLlm::calls("memory_save", vec![("text", Value::Str("用户叫小明".to_string()))]);
@@ -76,7 +77,7 @@ fn 重启之后它还记着() {
     {
         let nb = FileNotebook::open(&tmp.0).unwrap();
         let body = FakeBody::new();
-        let b = briefing(&Persona::default(), &body.state(), &xiaoxiaobai(), true, &[]);
+        let b = briefing(&xiaoxiaobai_persona(), &body.state(), &xiaoxiaobai(), true, &[]);
         let llm = FakeLlm::calls("memory_save", vec![("text", Value::Str("用户喜欢蓝色".to_string()))]);
         let mut brain = Brain::new(llm, body, b.system, b.tools).with_notebook(nb);
         brain.turn("我喜欢蓝色").unwrap();
@@ -85,7 +86,7 @@ fn 重启之后它还记着() {
     // 重新打开（相当于重启）
     let nb2 = FileNotebook::open(&tmp.0).unwrap();
     let memories = nb2.memories().unwrap();
-    let p = briefing(&Persona::default(), &FakeBody::new().state(), &xiaoxiaobai(), true, &memories).system;
+    let p = briefing(&xiaoxiaobai_persona(), &FakeBody::new().state(), &xiaoxiaobai(), true, &memories).system;
     assert!(p.contains("用户喜欢蓝色"), "重启之后忘了：\n{p}");
 }
 
@@ -96,7 +97,7 @@ fn 问起以前的事_它去查而不是编() {
     nb.remember("用户养了一只叫豆豆的猫").unwrap();
 
     let body = FakeBody::new();
-    let b = briefing(&Persona::default(), &body.state(), &xiaoxiaobai(), true, &nb.memories().unwrap());
+    let b = briefing(&xiaoxiaobai_persona(), &body.state(), &xiaoxiaobai(), true, &nb.memories().unwrap());
     // 模型"决定"去查 —— 但它问的是**查得到**的东西
     let llm = FakeLlm::calls("recall", vec![("query", Value::Str("猫".to_string()))]);
     let mut brain = Brain::new(llm, body, b.system, b.tools).with_notebook(nb);
@@ -123,7 +124,7 @@ fn 查不到就明说查不到_而不是给个空的() {
     let nb = FileNotebook::open(&tmp.0).unwrap();
 
     let body = FakeBody::new();
-    let b = briefing(&Persona::default(), &body.state(), &xiaoxiaobai(), true, &[]);
+    let b = briefing(&xiaoxiaobai_persona(), &body.state(), &xiaoxiaobai(), true, &[]);
     let llm = FakeLlm::calls("recall", vec![("query", Value::Str("量子纠缠".to_string()))]);
     let mut brain = Brain::new(llm, body, b.system, b.tools).with_notebook(nb);
 

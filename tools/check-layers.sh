@@ -132,7 +132,11 @@ fi
 #    ⇒ 换一个落地应用（轮式 / 没有手 / 只有屏幕）就得**回来改 core**，⛔ 那正是要避免的。
 #
 # ⭐ 判决标准一句话：**"有手没手"是【场景】的差异，⛔ 不是【平台】的规定。**
-#    ⇒ 那些词该出现在**场景那一份目录**里（现在是 `device::fake::xiaoxiaobai()`），⛔ 不是这儿。
+#    ⇒ 那些词该出现在**场景那一份目录**里（现在是 `device::scenario` 那两个样例），⛔ 不是这儿。
+#
+# ⚠️ 同类的还有一次（2026-12-07）：**`Persona::default()` 里写死过「小小白」**——
+#    「你是谁」也是场景 / 产品的事 ⇒ 已经搬走（`device::scenario::{xiaoxiaobai_persona, microduck_persona}`）。
+#    ⛔ 而「产品名」这条**没有机械判据**（名字列不完）—— 只能靠人，或者靠**这条 D 的同类推理**。
 echo
 echo "── D · core/ 里不许有形态名词（那是场景的事）──"
 # ⚠️ 词边界要**自己写**：`stand` 不该命中 `understand`、`head` 不该命中 `header`
@@ -141,7 +145,7 @@ hits=$(scan_code "$shape_pat")
 if [ -n "$hits" ]; then
     fail "core/ 的实现代码里出现了形态名词（那属于【场景】，该写在场景那份目录里）："
     printf '%s\n' "$hits" | sed 's/^/      /'
-    echo "      ⚠️ 判据见 docs/架构与数据流.md 第 1 节；场景那份样例在 device/src/fake.rs"
+    echo "      ⚠️ 判据见 docs/架构与数据流.md 第 1 节；场景那两份样例在 device/src/scenario.rs"
 else
     echo "  ✅ 干净（core 不认识「有手没手」—— 它只知道「下发的动作名」这回事）"
 fi

@@ -589,7 +589,7 @@ mod tests {
     fn 请求体是_openai_兼容的形状() {
         let mut c = client(&["data: [DONE]"]);
         // ⭐ 工具表**由场景给**（这里是「小小白」那份样例）—— ⛔ core 里没有默认的那张
-        let tools = crate::fake::xiaoxiaobai().tools;
+        let tools = crate::xiaoxiaobai().tools;
         c.chat(&[Msg::user("往前走两步")], &tools).unwrap();
 
         let body: Json = json::parse(&c.transport.seen_body.borrow()).unwrap();
@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn 工具的_schema_带着区间和白名单() {
         let mut c = client(&["data: [DONE]"]);
-        let tools = crate::fake::xiaoxiaobai().tools;
+        let tools = crate::xiaoxiaobai().tools;
         c.chat(&[Msg::user("走")], &tools).unwrap();
 
         let body: Json = json::parse(&c.transport.seen_body.borrow()).unwrap();
@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(mode.get("type").and_then(Json::as_str), Some("string"));
         let list = mode.get("enum").and_then(Json::as_arr).unwrap();
         assert!(list.iter().any(|v| v.as_str() == Some("stand")), "enum 里没有 stand");
-        assert_eq!(list.len(), crate::fake::MODES.len(), "enum 应该就是那张白名单");
+        assert_eq!(list.len(), crate::scenario::MODES.len(), "enum 应该就是那张白名单");
 
         // ── 无参数的工具：properties 空对象、required 空数组 ──
         let ps = params("robot_estop");

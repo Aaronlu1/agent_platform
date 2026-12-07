@@ -31,9 +31,9 @@
 | 假大脑 / 假躯体（脱机回归） | ✅ `device::fake` |
 | ⭐ **真 LLM 客户端**（OpenAI 兼容 · 流式 · 工具调用碎片重组） | ✅ `device::llm_http` · 🧪 8 条测试**不联网不用密钥** · ✅ **拿真 key 跑通了**（2026-12-07：`make live` 退出 0） |
 | 手写的最小 JSON（⛔ 不引库） | ✅ `device::json` · 7 条测试 |
-| ⭐ **提示词组装**（人格 + 机器人状态 + 开关 + **场景给的身体说法**） | ✅ `core::prompt::briefing` · ⭐ **提示词和工具表一起出来**（⛔ 不可能"说了能做、工具里没有"）· ⛔ 关掉身体控制后一个字都不提身体 |
+| ⭐ **提示词组装**（场景给的人格 + 机器人状态 + 开关 + **场景给的身体说法**） | ✅ `core::prompt::briefing` · ⭐ **提示词和工具表一起出来**（⛔ 不可能"说了能做、工具里没有"）· ⛔ 关掉身体控制后一个字都不提身体 |
 | ⭐ **工具参数表 = schema + 校验的同一份来源** | ✅ `core::tools` · 🧪 **不许漂**的机械判据（扫全表逐个弄坏，每个都必须被拒） |
-| ⭐⭐ **换一个身体不用改 `core`** | ✅ **「方案 C」**：`Intent` 只剩 `Estop`+`Act{动作名,参数}` · **工具表由场景给**（样例 `device::fake::xiaoxiaobai()`）· 🧪 机械判据：`core` 里**一个形态名词都不许有**（`check-layers.sh` **D 条**，负向验过） |
+| ⭐⭐ **换一个身体不用改 `core`** | ✅ **「方案 C」**：`Intent` 只剩 `Estop`+`Act{动作名,参数}` · **工具表和人设都由场景给**（样例 `device/src/scenario.rs`）· 🧪 机械判据：`core` 里**一个形态名词都不许有**（`check-layers.sh` **D 条**，负向验过） |
 | ⭐ **能真的跟它说话**（网页 / 终端） | ✅ `agentd serve` / `agentd chat` · 🧪 起服务烟测过（六条） |
 | ⭐⭐ **它能记住你**（长期记忆 · 落盘 · 跨重启） | ✅ `core::notes` + `device::FileNotebook` · 🧪 **真模型端到端验过**（见下） |
 | ⭐ **知识库**（喂资料 + BM25 检索） | ✅ 网页上「📚 教它一份资料」· 🧪 真机验过：喂进去后再问，它答出了**只有那份资料里才有的数** |
@@ -103,7 +103,7 @@ cargo build -p agentd --no-default-features     # ⭐ 拿掉网页
 | `web.rs`（HTML / CSS / 那段录音 JS） | ⛔ **不是** | 那是**这一版网页**，换个场景就重写 |
 | `demo.rs` | ⛔ 不是 | 脱机演示用的 |
 | ⚠️ `eval.rs` 的**用例集** | 🟡 **改** | 那是**产品**的验收标准（`core` 那边的引擎不动） |
-| ⚠️ `device::fake::xiaoxiaobai()` | 🟡 **改** | 那是**这个身体**那份目录（⭐ 换硬件就换它） |
+| ⚠️ `device::scenario` 那两份 | 🟡 **改** | 那是**这个身体**那份目录 + 那份人格（⭐ 换硬件/换产品就换它） |
 
 ## ⭐ 场景挑组件：**开 feature**（⛔ 不是拆 crate）
 
@@ -126,27 +126,38 @@ brain-device = { path = "…", default-features = false, features = ["llm", "tts
 ⭐ **`fake`（假大脑 / 假躯体）故意不做 feature** —— 它小、无依赖，
 而且**每个场景的判据都要它**（"不接真 key 也能跑"）。
 
-## ⭐⭐ 换一个身体：**换场景那一份目录**（⛔ core 一个字不改）
+## ⭐⭐ 换一个身体 = **换场景那一份**（⛔ core 一个字不改）
 
-```rust
-// device/src/fake.rs —— ⚠️ 这是【小小白】那一份（一个**样例**，⛔ 不是平台的规定）
-pub const XIAOXIAOBAI_BODY: &str = "我是一台桌面上的小双足机器人……";   // ⭐ 形态假设全归这一句
-pub const MODES:   &[&str] = &["stand", "walk", "skate", "gymnastics", "peek"];
-pub const GESTURES: &[&str] = &["wave", "bow", "heart", "cheer", "stretch", "random"];
-pub fn xiaoxiaobai() -> Catalog { /* 平台那几件 + 这个身体会的 */ }
+`device/src/scenario.rs` —— **一个场景 = 一份目录（身体 + 会什么）+ 一份人格（它是谁）**：
+
+| 样例 | 形态 | 有手吗 | 会什么（举例） |
+|---|---|---|---|
+| `xiaoxiaobai()` | 桌面双足 + **双臂** | ✅ 有 | `robot_walk` · `robot_gesture`（挥手/比心） |
+| `microduck()` | **鸭形双足**（两条腿 + 颈/头/嘴，15 舵机） | ⛔ **没有** | `duck_walk` · `duck_head`（点头/摇头）· `duck_sit` / `duck_get_up` / `duck_peck` |
+
+⭐ **两份都是样例，⛔ 不是平台的规定** —— 换一个落地应用（没手 / 轮式 / 只有屏幕）**就换这一份**。
+
+```sh
+make chat  SCENARIO=microduck          # ⭐ 跟那只「没有手」的鸭子说话（假大脑）
+make chat  SCENARIO=microduck LIVE=1   #    真模型（🧪 跑过：它调 duck_walk / duck_head）
 ```
 
 | 换什么 | 改哪儿 |
 |---|---|
-| 换一个**落地应用**（轮式 / 没有手 / 只有屏幕） | ⭐ `device::fake::xiaoxiaobai()` **那一份**（或者是它旁边新写一份）—— `body_hint` + 工具表 |
+| 换一个**落地应用** | ⭐ `device/src/scenario.rs` **里加一份**（`body_hint` + 工具表 + 人格） |
 | ⛔ **不用改** | `core/` 一个字 · `device/` 的其余实现 · `services/` 的组装 |
 
 ⭐ 判据一句话：**"有手没手"是【场景】的差异，⛔ 不是【平台】的规定。**
 🧪 **机械查**：`tools/check-layers.sh` 的 **D 条** —— `core` 里出现 `walk` / `hand` / `leg` / `head` …
 就退出码 **2**（**负向验过**：塞一个 `"robot_walk"` 进 core ⇒ 报出那一行）。
 
-⚠️ **诚实说一句**：这条收益**要等第二个形态真的出现才兑现** ——
-现在只证明了"**能**换"（`services/agentd/tests/step0.rs` 里现造了一份"没手"的目录跑通）。
+⭐ **两次都是真跑出来的问题逼出来的**（⛔ 不是"想清楚了才搬"）：
+1. 打招呼时它自己**挥了手** ⇒ 提示词 / 工具描述加硬（见下面「评测」那节）
+2. ⚠️ 拿鸭子的目录去聊，它**自称「小小白」** ⇒ **人格也归场景**了
+   （`Persona::default()` 里原来写死过"小小白" —— 那是【产品】的脸，被**平台层**预置了）
+
+⚠️ **而"用例集"不在场景那份里** —— 它是**产品**的验收标准（`services/agentd/eval.rs`）
+⇒ 换个身体要换的其实是**三份**：目录 · 人格 · 用例集（⛔ 引擎一个字不动）。
 
 ⚠️⚠️ **`cargo test` 默认只测【默认 feature】** ⇒ 别的组合会烂。
 ⇒ `tools/check-features.sh`（已进 `make check`）**逐个组合编一遍，⛔ 零警告才算过**。
@@ -237,7 +248,7 @@ make measure WHAT=tts              # 只量某一个（image / tts / latency / a
 | 目录 | 是什么 | 换大模型 / 换平台 / **换身体**要改吗 |
 |---|---|---|
 | `core/` | ① **逻辑**：`trait Llm` · `trait Body` · 安全门 · 调度循环 · 评测**引擎** | ❌ **一个字都不改**（⭐ 它里面**没有**工具表 / 动作词汇 / 用例集） |
-| `device/` | ② **实现**：真 LLM 客户端 · **假大脑 / 假躯体** · ⚠️ **场景那份样例目录**（`fake::xiaoxiaobai()`） | ❌ 不改（⭐ 换身体 = **换那一份样例**） |
+| `device/` | ② **实现**：真 LLM 客户端 · **假大脑 / 假躯体** · ⚠️ **场景那两份样例**（`scenario.rs`） | ❌ 不改（⭐ 换身体/产品 = **换那一份样例**） |
 | `services/agentd/` | 应用：把 `core` + `device` 组装成一个能跑的东西 · ⚠️ **产品那份用例集** | ❌ 不改（⭐ 换产品 = 换用例集） |
 | `tools/` | 宿主侧脚本（**分层体检**在这里） | 🟡 部分 |
 | `cmemory/` | ⭐ **给 AI 看的记忆**（准则 · 事实 · 焦点）—— 开工要读 | —— |

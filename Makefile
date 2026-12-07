@@ -57,6 +57,12 @@ test:
 LIVE ?=
 LIVEARG := $(if $(LIVE),--live,)
 
+# ⭐ **换一个身体**（场景那份样例；见 device/src/scenario.rs）。
+#    xiaoxiaobai（有手）· microduck（**没有手**，两条腿 + 颈/头/嘴）
+#    ⚠️ 换它**不会动 core 一个字** —— 这就是"平台"的意思。
+SCENARIO ?= xiaoxiaobai
+SCENARG := $(if $(filter-out xiaoxiaobai,$(SCENARIO)),--scenario $(SCENARIO),)
+
 run:
 	@cargo run -q -p agentd -- demo
 
@@ -64,10 +70,10 @@ run:
 HOST ?= 127.0.0.1
 PORT ?= 8090
 serve:
-	@cargo run -q -p agentd -- serve $(LIVEARG) --host $(HOST) --port $(PORT)
+	@cargo run -q -p agentd -- serve $(LIVEARG) $(SCENARG) --host $(HOST) --port $(PORT)
 
 chat:
-	@cargo run -q -p agentd -- chat $(LIVEARG)
+	@cargo run -q -p agentd -- chat $(LIVEARG) $(SCENARG)
 
 # ⭐⭐ **跑用例集，出成绩单** —— 这就是"平台出决策"那件事。
 # ⚠️ 它要**真模型**（假大脑不会调工具，跑出来全挂，没意义）。
@@ -75,7 +81,7 @@ chat:
 # ⚠️ 用 **REPEAT=N** 看**稳定性**（同一条跑 N 遍，行为一致吗）。
 REPEAT ?= 1
 eval:
-	@cargo run -q -p agentd -- eval $(LIVEARG) --repeat $(REPEAT)
+	@cargo run -q -p agentd -- eval $(LIVEARG) $(SCENARG) --repeat $(REPEAT)
 
 .PHONY: eval features
 

@@ -155,7 +155,16 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         self.state.lock().ok().and_then(|st| st.last.clone())
     }
 
+    /// ⭐ 它叫什么（**场景/产品**给的，⛔ 平台不预置）—— 终端/页面上挂个名字时用它。
+    ///
+    /// ⚠️ 原来终端那句**写死了「小小白：」** —— 🧪 换成 microduck 的场景之后，
+    ///    它明明在说"我是小鸭子"，屏幕上却挂着"小小白："（同一类毛病）。
+    pub fn name(&self) -> &str {
+        self.persona.name.trim()
+    }
+
     /// `(记忆条数, 知识库篇数)`。
+    // ⚠️ 这个 `allow` 是**给"拿掉 web 那一半"用的** —— 那时只有网页用它（见 check-features.sh）
     #[allow(dead_code)]
     pub fn stats(&self) -> (usize, usize) {
         self.state.lock().map(|st| st.brain.notebook().stats()).unwrap_or((0, 0))
@@ -443,13 +452,13 @@ fn show(v: &Value) -> String {
 mod tests {
     use super::*;
     use crate::http::parse_request;
-    use brain_core::prompt::Persona;
+    use brain_device::xiaoxiaobai_persona;
     use brain_core::port::Value;
-    use brain_device::fake::xiaoxiaobai;
+    use brain_device::xiaoxiaobai;
     use brain_device::{FakeBody, FakeLlm};
 
     fn app() -> App<FakeLlm, FakeBody> {
-        App::without_notebook(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new(), xiaoxiaobai())
+        App::without_notebook(xiaoxiaobai_persona(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new(), xiaoxiaobai())
     }
 
     fn req(method: &str, path: &str) -> Request {
@@ -479,7 +488,7 @@ mod tests {
     #[test]
     fn json_接口能进能出() {
         let a = App::without_notebook(
-            Persona::default(),
+            xiaoxiaobai_persona(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
             xiaoxiaobai(),
@@ -553,7 +562,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("agp-app-learn-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let nb = brain_device::FileNotebook::open(&path).unwrap();
-        let a = App::new(Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb, xiaoxiaobai());
+        let a = App::new(xiaoxiaobai_persona(), FakeLlm::say("好"), FakeBody::new(), nb, xiaoxiaobai());
 
         assert_eq!(a.stats(), (0, 0));
         assert_eq!(a.learn("保养", "每三个月上油").unwrap(), (0, 1));
@@ -588,7 +597,7 @@ mod tests {
     fn 历史只给人话_不给_system_和_tool() {
         // ⭐ 界面要的是"人话那几条"；⛔ system / tool 混进去既乱又泄内部结构
         let a = App::without_notebook(
-            Persona::default(),
+            xiaoxiaobai_persona(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
             xiaoxiaobai(),
@@ -613,7 +622,7 @@ mod tests {
     #[test]
     fn 上一轮报告拿得到() {
         let a = App::without_notebook(
-            Persona::default(),
+            xiaoxiaobai_persona(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
             xiaoxiaobai(),

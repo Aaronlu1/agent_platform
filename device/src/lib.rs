@@ -43,9 +43,18 @@ pub mod asr;
 // ⛔ 脱机测的地基 —— **故意不做 feature**（小 · 无依赖 · 每个场景的判据都要它）
 pub mod fake;
 
+// ⭐ **场景样例**（"这个身体长什么样 + 它会什么 + 它是谁"）—— ⚠️ **样例，⛔ 不是平台的规定**
+//    🧪 2026-12-07 从三处搬来的一处：`core/`（`TOOLS`+`MODES`+`GESTURES`）·
+//       `fake.rs` · 以及 `core::prompt::Persona::default()`（那里面写死过"小小白"）。
+//    现在两位：`xiaoxiaobai`（有手）· `microduck`（**没有手**）—— 各带**一份目录 + 一份人格**。
+//    ⭐ 换一个落地应用 = **换这一份**；`core` 一个字不改。
+pub mod scenario;
+
 #[cfg(feature = "asr")]
 pub use asr::AsrHttp;
 pub use fake::{FakeBody, FakeLlm};
+// ⭐ 两份样例挂到 crate 根上（调用点就短一行：`brain_device::xiaoxiaobai()`）
+pub use scenario::{microduck, microduck_persona, xiaoxiaobai, xiaoxiaobai_persona};
 #[cfg(feature = "llm")]
 pub use llm_http::{Config, LlmHttp};
 #[cfg(feature = "notes")]

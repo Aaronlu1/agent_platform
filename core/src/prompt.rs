@@ -24,7 +24,21 @@ use crate::port::{BodyState, Note, NoteSource, ToolSpec};
 use crate::tools::Catalog;
 
 /// 人格设定 —— ⭐ 这里是**唯一**该出现"性格"的地方。
-#[derive(Debug, Clone)]
+///
+/// ⚠️⚠️ **但"具体是谁、什么性格"⛔ 不是平台的规定** —— 🧪 2026-12-07 起
+///    这个类型**没有 `Default`**（原来那一份写死的是「小小白」，
+///    结果拿 microduck 的目录去聊，它**自称「小小白」**——
+///    那是【小小白这个产品】的脸，被**平台层**预置了）。
+///
+/// ⭐ **人格由【场景/产品】给**（样例在 `device/src/scenario.rs`：
+///    `xiaoxiaobai_persona()` / `microduck_persona()`）—— 同一个道理：
+///    **"你是谁"跟"你长什么样"一样，都是场景的**，⛔ 平台一个字都不该定。
+///
+/// ⚠️ 两个字段**分工别混**：
+/// - 这里只写**性格 / 说话方式**（"好奇、爱聊天、说话简短"）
+/// - ⛔ **能力别写在这儿** —— "能不能走、有没有手"归 [`crate::tools::Catalog::body_hint`]
+///   （写了又做不到 = 模型会开始编）
+#[derive(Debug, Clone, PartialEq)]
 pub struct Persona {
     pub name: String,
     /// 人格描述。⚠️ 是**给模型看的散文**，⛔ 不是给代码解析的。
@@ -32,16 +46,6 @@ pub struct Persona {
     /// 允许动身体吗。⛔ 关掉时提示词里**不许**出现任何"你可以走路"这类话
     /// （说了又做不到 = 模型会开始编）。
     pub can_move: bool,
-}
-
-impl Default for Persona {
-    fn default() -> Self {
-        Self {
-            name: "小小白".to_string(),
-            text: "你是一个桌面上的小机器人，个子不高，性格好奇、爱聊天。说话简短、口语化。".to_string(),
-            can_move: true,
-        }
-    }
 }
 
 /// ⭐ 一轮要用的东西：**提示词 + 工具表**。
@@ -162,12 +166,21 @@ mod tests {
 
     const HINT: &str = "我有一对能摆姿势的小手臂；我能在地面上移动。";
 
+    /// ⚠️ **判据用的**人格 —— ⛔ `core` 里**不许**预置一份（那是场景/产品的事）。
+    fn persona() -> Persona {
+        Persona {
+            name: "小小白".to_string(),
+            text: "你是一个桌面上的小机器人，个子不高，性格好奇、爱聊天。说话简短、口语化。".to_string(),
+            can_move: true,
+        }
+    }
+
     fn state() -> BodyState {
         BodyState { mode: "stand".to_string(), battery_v: 7.42 }
     }
 
     fn text(can_move: bool, memories: &[Note]) -> String {
-        briefing(&Persona::default(), &state(), &catalog(HINT), can_move, memories).system
+        briefing(&persona(), &state(), &catalog(HINT), can_move, memories).system
     }
 
     #[test]
@@ -186,7 +199,7 @@ mod tests {
     #[test]
     fn 模式不知道时如实说不知道() {
         let s = BodyState { mode: String::new(), battery_v: 0.0 };
-        let b = briefing(&Persona::default(), &s, &catalog(HINT), true, &[]);
+        let b = briefing(&persona(), &s, &catalog(HINT), true, &[]);
         assert!(b.system.contains("不知道"));
     }
 
@@ -229,7 +242,7 @@ mod tests {
                 estop: false,
             }],
         };
-        let b = briefing(&Persona::default(), &state(), &other, true, &[]);
+        let b = briefing(&persona(), &state(), &other, true, &[]);
         assert!(b.system.contains("不会移动"), "换身体之后提示词该变：{}", b.system);
         assert!(!b.system.contains(HINT), "⛔ 旧身体的说法还在");
         assert!(b.system.contains("blink"), "新身体的工具没列出来：{}", b.system);
@@ -240,7 +253,7 @@ mod tests {
 
     #[test]
     fn 提示词列的工具和发出去的工具是同一份() {
-        let b = briefing(&Persona::default(), &state(), &catalog(HINT), true, &[]);
+        let b = briefing(&persona(), &state(), &catalog(HINT), true, &[]);
         for t in &b.tools {
             assert!(b.system.contains(t.name), "⛔ 工具 {} 发出去了却没在提示词里", t.name);
         }
@@ -254,7 +267,7 @@ mod tests {
 
     #[test]
     fn 关掉身体控制之后_一个字都不提身体() {
-        let b = briefing(&Persona::default(), &state(), &catalog(HINT), false, &[]);
+        let b = briefing(&persona(), &state(), &catalog(HINT), false, &[]);
         assert!(b.system.contains("只能聊天"), "应该明说做不到：{}", b.system);
         assert!(!b.system.contains("[可用工具]"), "⛔ 关掉了还列工具");
         assert!(!b.system.contains("go"), "⛔ 关掉了还提动作名");
@@ -270,7 +283,7 @@ mod tests {
             body_hint: "我只有一块屏幕。".into(),
             tools: vec![ToolSpec { name: "peek", desc: "读状态", params: &[], kind: ToolKind::Status, estop: false }],
         };
-        let b = briefing(&Persona::default(), &state(), &only_talk, true, &[]);
+        let b = briefing(&persona(), &state(), &only_talk, true, &[]);
         assert!(b.system.contains("只能聊天"), "{}", b.system);
     }
 

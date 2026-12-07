@@ -31,7 +31,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use brain_core::port::{Body, Llm, Notebook};
-use brain_core::prompt::Persona;
 use brain_device::{CurlTransport, FakeBody, FakeLlm, FileNotebook, LlmHttp, TtsHttp};
 
 use crate::app::App;
@@ -79,6 +78,8 @@ fn run() -> i32 {
     let mut port: u16 = 8090;
     let mut repeat: usize = 1;
     let mut quiet = false;
+    // ⭐ **要哪个身体**（名字 = `device/src/scenario.rs` 里那两个样例函数）
+    let mut scenario = "xiaoxiaobai".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -87,6 +88,14 @@ fn run() -> i32 {
             // ⚠️ 排障用：怀疑记忆那块在捣乱时把它摘掉
             "--no-notes" => no_notes = true,
             "--quiet" => quiet = true,
+            // ⭐ 换一个身体 —— ⚠️ 只换**场景那一份目录**，⛔ `core` 一个字不动
+            "--scenario" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => scenario = v.clone(),
+                    None => return usage("--scenario 后面要给个名字（xiaoxiaobai / microduck）"),
+                }
+            }
             "--repeat" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
@@ -132,12 +141,35 @@ fn run() -> i32 {
         None => return help(),
     };
 
+    // ⚠️ **用例集是【产品】那一份**（见 `eval.rs` 的 `CASES`）——
+    //    小小白那套用例里写着 `robot_walk`，拿它去评**别的身体**只会得到**误导的**结果
+    //    （挂的原因会是"没有这个工具"，那是**场景不匹配**，⛔ 不是模型的错）。
+    if matches!(mode, Mode::Eval { .. }) && scenario != "xiaoxiaobai" {
+        eprintln!("⛔ 这个场景还没有自己的用例集：{scenario}");
+        eprintln!("   ⭐ 用例集是【产品】的验收标准（`services/agentd/src/eval.rs`），");
+        eprintln!("     现在写的那套是给【小小白】的 —— 换个身体要**另写一份**，⛔ 不能拿旧的套。");
+        return 2;
+    }
+
     // ── 组装：真模型 还是 假大脑 ──
-    let persona = Persona::default();
     let body = FakeBody::new();
-    // ⭐⭐ **这个身体的目录** —— ⚠️ **换落地应用就换这一行**（⛔ core 一个字不动）。
-    //    这里是「小小白」那份（双足 + 双臂 + 滑板鞋）—— ⚠️ 它是**一个样例**，不是平台规定。
-    let catalog = brain_device::fake::xiaoxiaobai();
+    // ⭐⭐ **一个场景 = 一份人格 + 一份目录** —— ⚠️ **换落地应用就换这一行**（⛔ core 一个字不动）。
+    //    🧪 2026-12-07 起有了**两份样例**：小小白（有手）· microduck（**没有手**）。
+    //    ⭐ 两份摆在一起，就是为了让"换身体/换产品"这件事**看得见**（`--scenario` 挑）。
+    //
+    // ⚠️⚠️ **人格也在场景那份里** —— 🧪 起因是一个真跑出来的 bug：
+    //    拿 microduck 的目录去聊，它**自称「小小白」**（因为人格原来写死在
+    //    `core::prompt::Persona::default()` 里，那是【小小白这个产品】的脸）。
+    //    ⇒ ⭐ 同一个道理：**"你是谁、什么性格"是【场景/产品】的**，⛔ 平台层不预置一份。
+    let (persona, catalog) = match scenario.as_str() {
+        "xiaoxiaobai" => (brain_device::xiaoxiaobai_persona(), brain_device::xiaoxiaobai()),
+        "microduck" => (brain_device::microduck_persona(), brain_device::microduck()),
+        other => {
+            return usage(&format!(
+                "没有这个场景 {other}（样例只有 xiaoxiaobai / microduck，见 device/src/scenario.rs）"
+            ))
+        }
+    };
 
     // ⭐ 笔记本（长期记忆 + 知识库）—— `chat` / `serve` 都接上，⛔ 只有 demo 不接。
     // ⚠️ `--no-notes` 是**排障用的**（怀疑记忆这块在捣乱时把它摘掉）。
@@ -169,6 +201,12 @@ fn run() -> i32 {
     };
     let (m, d) = notebook.stats();
     println!("笔记本 {}（记忆 {m} 条 · 知识库 {d} 篇）", path.display());
+    // ⭐ 换过身体就说一声 —— 不然"它怎么忽然不会挥手了"会让人摸不着头脑
+    if scenario != "xiaoxiaobai" {
+        println!(
+            "⭐ 场景：{scenario} —— ⚠️ 这个身体会什么在 `device/src/scenario.rs`（⛔ core 一个字没改）"
+        );
+    }
 
     if live {
         match LlmHttp::from_env(CurlTransport::default()) {
@@ -270,7 +308,8 @@ where
         match app.say(said) {
             Ok(report) => {
                 if !report.reply.trim().is_empty() {
-                    println!("小小白：{}", report.reply.trim());
+                    // ⭐ 名字**从场景那份人格来** —— ⛔ 不写死（换了身体它会改名）
+                    println!("{}：{}", app.name(), report.reply.trim());
                 }
                 for i in &report.intents {
                     println!("  ⭐ 下发给小脑：{}", app::intent_text(i));
@@ -294,13 +333,17 @@ fn usage(bad: &str) -> i32 {
 
 fn help() -> i32 {
     println!(
-        "agentd —— 小小白的大脑\n\
+        "agentd —— 大脑服务（把 core + device 组装成一个能跑的东西）\n\
          \n\
          用法：\n\
          \x20 agentd demo                                    脱机演示（假大脑按脚本）\n\
          \x20 agentd serve [--live] [--host H] [--port N]    网页对话（默认 127.0.0.1:8090）\n\
          \x20 agentd chat  [--live]                          终端对话\n\
          \x20 agentd eval  [--live] [--repeat N] [--quiet]     ⭐ 跑用例集出成绩单\n\
+         \n\
+         ⭐ --scenario 换一个身体（样例：xiaoxiaobai / microduck）—— ⛔ core 一个字不改\n\
+         \x20   例：agentd chat --live --scenario microduck（那个鸭子**没有手**）\n\
+         ⚠️ eval ⛔ 不能配合别的场景 —— 用例集是【产品】的验收标准，换个身体要另写一份\n\
          \n\
          ⚠️ 不给 --live 就是假大脑（回声），只用来验管道，⛔ 不是智能。\n\
          ⭐ --live 的密钥只从环境变量读（默认 DASHSCOPE_API_KEY）；\n\

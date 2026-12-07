@@ -33,7 +33,7 @@ use crate::port::{Intent, Param, ParamKind, ToolCall, ToolKind, ToolSpec};
 /// ⭐ **一个身体会什么** —— ⚠️ **场景给的**。
 ///
 /// ⚠️ 它住在 `core` 只是**因为类型要有个家** —— 里面**一个具体的身体都没有**。
-///    小小白那份在 `device::fake`（⚠️ 它是**一个样例**，⛔ 不是平台的规定）。
+///    样例在 `device::scenario`（小小白 / microduck —— ⚠️ **都是样例**，⛔ 不是平台的规定）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Catalog {
     /// ⭐ **写进提示词的"这个身体是什么样"**。

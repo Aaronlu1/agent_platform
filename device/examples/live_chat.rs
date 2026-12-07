@@ -48,7 +48,7 @@ fn main() {
 
     // ── ② 带工具表 —— 验大脑的命门 ──
     // ⚠️ 工具表**由场景给**（这里是「小小白」那份样例）—— ⛔ core 里没有默认的那张。
-    let catalog = brain_device::fake::xiaoxiaobai();
+    let catalog = brain_device::xiaoxiaobai();
     println!("── ② 带工具表（问它会不会调 robot_walk）──");
     match llm.chat(&[Msg::user("往前走两步")], &catalog.tools) {
         Ok(out) => {

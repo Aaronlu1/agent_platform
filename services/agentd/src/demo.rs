@@ -20,7 +20,7 @@ use crate::app::intent_text;
 fn new_brain(llm: FakeLlm, persona: &Persona) -> Brain<FakeLlm, FakeBody> {
     let body = FakeBody::new();
     // ⭐ 用「小小白」那份目录（⚠️ 一个**样例**，不是平台规定）
-    let catalog = brain_device::fake::xiaoxiaobai();
+    let catalog = brain_device::xiaoxiaobai();
     let b = briefing(persona, &body.state(), &catalog, persona.can_move, &[]);
     Brain::new(llm, body, b.system, b.tools)
 }
@@ -30,10 +30,10 @@ pub fn run() {
     println!("⚠️ 下面每一轮都走【假大脑】按脚本回答，⛔ 不联网、不用密钥。");
     println!("⚠️ 假大脑不看你说了什么 —— 一个场景一个脑子，别把它当「会应答」的。\n");
 
-    show_prompt("默认（能动身体）", &Persona::default());
-    show_prompt("关掉「允许动身体」之后", &Persona { can_move: false, ..Persona::default() });
+    show_prompt("默认（能动身体）", &brain_device::xiaoxiaobai_persona());
+    show_prompt("关掉「允许动身体」之后", &Persona { can_move: false, ..brain_device::xiaoxiaobai_persona() });
 
-    let p = Persona::default();
+    let p = brain_device::xiaoxiaobai_persona();
 
     scenario("聊两句（不动身体）", "你好呀", &p, FakeLlm::say("你好呀，我是小小白。"));
     scenario(
@@ -56,7 +56,7 @@ pub fn run() {
     );
 
     // ── ⛔ 负向：故意喂坏的，看它是不是真被挡住 ──
-    let p = Persona::default();
+    let p = brain_device::xiaoxiaobai_persona();
     scenario(
         "⛔ 负向：速度越界（vx=5）",
         "冲过去",
@@ -84,7 +84,7 @@ pub fn run() {
 fn show_prompt(title: &str, persona: &Persona) {
     println!("── 提示词：{title} ─────────────────────────");
     let body = FakeBody::new();
-    let catalog = brain_device::fake::xiaoxiaobai();
+    let catalog = brain_device::xiaoxiaobai();
     println!("{}\n", briefing(persona, &body.state(), &catalog, persona.can_move, &[]).system);
 }
 

@@ -17,13 +17,14 @@
 use brain_core::brain::MAX_ROUNDS;
 use brain_core::port::{Body, Intent, Value};
 use brain_core::prompt::{briefing, Persona};
+use brain_device::xiaoxiaobai_persona;
 use brain_core::Brain;
-use brain_device::fake::xiaoxiaobai;
+use brain_device::xiaoxiaobai;
 use brain_device::{FakeBody, FakeLlm};
 
 /// ⭐ 组装一个脑子 —— ⚠️ **工具表从目录来**（⛔ 不是从 `core` 里那张写死的表）。
 fn brain(llm: FakeLlm) -> Brain<FakeLlm, FakeBody> {
-    let persona = Persona::default();
+    let persona = xiaoxiaobai_persona();
     let body = FakeBody::new();
     let b = briefing(&persona, &body.state(), &xiaoxiaobai(), persona.can_move, &[]);
     Brain::new(llm, body, b.system, b.tools)
@@ -135,7 +136,7 @@ fn 白名单外的模式名被拒() {
 
 #[test]
 fn 小脑拒绝时_整轮对话不该崩() {
-    let persona = Persona::default();
+    let persona = xiaoxiaobai_persona();
     let body = FakeBody::refusing("电量太低");
     let b = briefing(&persona, &body.state(), &xiaoxiaobai(), persona.can_move, &[]);
     let mut brain = Brain::new(FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]), body, b.system, b.tools);
@@ -148,7 +149,7 @@ fn 小脑拒绝时_整轮对话不该崩() {
 
 #[test]
 fn 急停连会拒绝的小脑都挡不住() {
-    let persona = Persona::default();
+    let persona = xiaoxiaobai_persona();
     let body = FakeBody::refusing("电量太低");
     let b = briefing(&persona, &body.state(), &xiaoxiaobai(), persona.can_move, &[]);
     let mut brain = Brain::new(FakeLlm::calls("robot_estop", vec![]), body, b.system, b.tools);
@@ -171,7 +172,7 @@ fn 模型一直要工具会被轮次上限拦住() {
 
 #[test]
 fn 提示词里承诺的能力_真的能下发() {
-    let persona = Persona::default();
+    let persona = xiaoxiaobai_persona();
     let body = FakeBody::new();
     // ⭐ 提示词和工具表**一起拿** —— 用的就是同一份开关，⛔ 结构上对不上是不可能的
     let b = briefing(&persona, &body.state(), &xiaoxiaobai(), persona.can_move, &[]);
@@ -190,7 +191,7 @@ fn 提示词里承诺的能力_真的能下发() {
 
 #[test]
 fn 关掉身体控制之后_急停还在_别的都没了() {
-    let persona = Persona { can_move: false, ..Persona::default() };
+    let persona = Persona { can_move: false, ..xiaoxiaobai_persona() };
     let body = FakeBody::new();
     let b = briefing(&persona, &body.state(), &xiaoxiaobai(), persona.can_move, &[]);
 
@@ -205,7 +206,7 @@ fn 关掉身体控制之后_急停还在_别的都没了() {
 fn 换一份目录就是换一个身体_core_一个字不改() {
     // ⭐⭐ 这条钉的就是**方案 C 的意义**：
     //    ——⭐ 同一个 `Brain`、同一个安全门，**换一份目录** ⇒ 它就只认新身体的动作。
-    let persona = Persona::default();
+    let persona = xiaoxiaobai_persona();
     let body = FakeBody::new();
 
     // 造一个"**没有手**、只会前进和停"的身体（⛔ 不碰 core）
