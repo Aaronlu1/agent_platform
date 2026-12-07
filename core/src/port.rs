@@ -168,6 +168,33 @@ pub struct ToolSpec {
     pub name: &'static str,
     pub desc: &'static str,
     pub params: &'static [Param],
+    /// ⭐ **这个工具是干什么的** —— ⚠️ **场景填的**（⛔ core 不再靠名字猜）。
+    pub kind: ToolKind,
+    /// ⛔ **这个工具就是急停** —— ⛔ **永远不许被裁掉**。
+    ///
+    /// ⚠️ 一个字段两处用，而且**意思一致**：
+    /// 1. 裁剪时**跳过**它（"关掉身体控制"是"别自己乱动"，⛔ 不是"连停都不许停"）
+    /// 2. 安全门把它变成 [`Intent::Estop`]
+    pub estop: bool,
+}
+
+/// ⭐ **一个工具的去处** —— ⚠️ **场景填的**，⛔ 不是 core 靠名字猜的。
+///
+/// ⚠️ 原来这是写死的 `match name { "robot_walk" => Move, "memory_save" => Remember, … }`
+///    —— 那就等于"**core 认识那些名字**"。
+///    ⇒ 现在它是**数据** ✓ 加一个动作**不用改 core**。
+///
+/// ⭐ 前四种里，**只有 [`ToolKind::Body`] 是场景的** —— 其余三种是**平台自己的能力**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    /// 动身体 ⇒ 转给 [`Body`]。⚠️ 名字和参数**由场景定**，core 不认识。
+    Body,
+    /// 读身体状态 ⇒ [`Body::state`]。⭐ 平台能力（`Body` 是 core 的接口）。
+    Status,
+    /// 记一条关于用户的长期事实 ⇒ [`Notebook::remember`]。⭐ 平台能力。
+    Remember,
+    /// 查记忆 / 知识库 ⇒ [`Notebook::find`]。⭐ 平台能力。
+    Recall,
 }
 
 impl ToolSpec {
@@ -263,19 +290,40 @@ pub trait Llm {
 
 /// ⭐ **给小脑的意图** —— ⛔ **不是关节角**。
 ///
-/// ⚠️ 这里所有的速度都是**归一化**的 `-1..1`；换算成米/秒是**小脑**的账。
+/// # ⭐⭐ core **只认识一个动词**：急停
+///
+/// > 起因：用户 2026-12-06 —— *"后续的硬件会有差异，比如小小白是有手的，
+/// > 我的落地应用不一定有手"*。
+///
+/// ⚠️ 原来这里写着 `SetMode` / `Walk{vx,vy,wtheta}` / `Gesture` ——
+///    那**全是"双足 + 双臂"那个身体形态的词汇**。
+///    ⛔ 换句话说：**"场景假设"混进了"平台层"**（按 `09-软件架构` 那把尺子）。
+///
+/// ⇒ 现在只剩两种：
+///
+/// | | 是什么 | 为什么它留在这儿 |
+/// |---|---|---|
+/// | [`Intent::Estop`] | ⛔ 急停（卸力） | ⭐ **任何有执行器的都要它** —— 平台的**安全出口** |
+/// | [`Intent::Act`] | ⭐ **执行一个动作** | 名字和参数**由场景定义**，core ⛔ 不认识，只负责转下去 |
+///
+/// ⚠️ **"这个动作是什么意思"不在这儿** —— 那是**场景**的 [`Body::command`] 的事。
+///    🧪 原来那 37 行 `match name { "robot_walk" => … }` **搬到了场景里**，⛔ 不是消失了。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
-    /// 切换运动模式（stand / walk / skate / gymnastics / peek …，白名单在 [`crate::tools::MODES`]）。
-    SetMode { name: String },
-    /// 以给定速度走一段时间后停下。
-    Walk { vx: f64, vy: f64, wtheta: f64, seconds: f64 },
-    /// 用双臂和头做一个拟人动作。
-    Gesture { name: String },
-    /// 立即停下，原地站立。
-    Stop,
-    /// ⛔ 急停：立刻卸力。**这条路永远不许被挡**（安全门也不挡它）。
+    /// ⛔ 急停：立刻卸力。
+    ///
+    /// ⭐ **core 唯一认识的动词** —— 而且**它永远不许被挡**（安全门也不挡它）。
     Estop,
+    /// ⭐ **执行一个动作** —— ⚠️ 名字和参数**由场景定义**。
+    ///
+    /// ⚠️ 代价要说清：**丢了类型安全** —— 编译器不再帮你查"`walk` 有没有 `vx`"。
+    ///    ⭐ 改由**参数表**在运行期查（[`ToolSpec::check`]）—— 而它本来就在。
+    Act {
+        /// 动作名（就是模型调的那个工具名）。
+        name: String,
+        /// 参数（⚠️ 已经在安全门里校验过了）。
+        args: Vec<(String, Value)>,
+    },
 }
 
 /// 小脑报上来的状态（**只读回读**）。
@@ -350,6 +398,41 @@ pub struct NoEar;
 impl Ear for NoEar {
     fn hear(&self, _wav: &[u8]) -> Result<Heard, String> {
         Err("没配耳朵 —— 听不了".to_string())
+    }
+}
+
+impl Intent {
+    /// ⭐ 这个意图是**哪个动作**（急停返回 `"estop"`）。
+    ///
+    /// ⚠️ 判据用它 —— 而且它是**位置无关**的读法：
+    ///    `Intent::Act{"robot_walk"}` 和 `Intent::Estop` 都能问出名字。
+    pub fn act_name(&self) -> &str {
+        match self {
+            Intent::Estop => "estop",
+            Intent::Act { name, .. } => name,
+        }
+    }
+
+    /// ⭐ 取一个**数字**参数（⚠️ 类型不对就当没有，⛔ 不猜）。
+    pub fn act_num(&self, key: &str) -> Option<f64> {
+        match self {
+            Intent::Act { args, .. } => args.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+                Value::Num(n) => Some(*n),
+                _ => None,
+            }),
+            Intent::Estop => None,
+        }
+    }
+
+    /// ⭐ 取一个**字符串**参数。
+    pub fn act_text(&self, key: &str) -> Option<&str> {
+        match self {
+            Intent::Act { args, .. } => args.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+                Value::Str(s) => Some(s.as_str()),
+                _ => None,
+            }),
+            Intent::Estop => None,
+        }
     }
 }
 

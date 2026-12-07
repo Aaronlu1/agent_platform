@@ -6,9 +6,9 @@
 //! ⭐ 它同时是**给人看的一页说明书**：提示词长什么样 · 越界怎么被拒 ·
 //!    编造的工具名怎么被拒 —— 这些东西平时是看不见的。
 
-use brain_core::port::{Body, ToolSpec, Value};
-use brain_core::prompt::{system_prompt, Persona};
-use brain_core::{tools, Brain};
+use brain_core::port::{Body, Value};
+use brain_core::prompt::{briefing, Persona};
+use brain_core::Brain;
 use brain_device::{FakeBody, FakeLlm};
 
 use crate::app::intent_text;
@@ -19,9 +19,10 @@ use crate::app::intent_text;
 ///    会**明确回"没配笔记本"**，而不是假装记下了。
 fn new_brain(llm: FakeLlm, persona: &Persona) -> Brain<FakeLlm, FakeBody> {
     let body = FakeBody::new();
-    let tools: Vec<ToolSpec> = tools::enabled(persona.can_move);
-    let prompt = system_prompt(persona, &body.state(), &tools, &[]);
-    Brain::new(llm, body, prompt).with_tools(tools)
+    // ⭐ 用「小小白」那份目录（⚠️ 一个**样例**，不是平台规定）
+    let catalog = brain_device::fake::xiaoxiaobai();
+    let b = briefing(persona, &body.state(), &catalog, persona.can_move, &[]);
+    Brain::new(llm, body, b.system, b.tools)
 }
 
 pub fn run() {
@@ -83,8 +84,8 @@ pub fn run() {
 fn show_prompt(title: &str, persona: &Persona) {
     println!("── 提示词：{title} ─────────────────────────");
     let body = FakeBody::new();
-    let tools = tools::enabled(persona.can_move);
-    println!("{}\n", system_prompt(persona, &body.state(), &tools, &[]));
+    let catalog = brain_device::fake::xiaoxiaobai();
+    println!("{}\n", briefing(persona, &body.state(), &catalog, persona.can_move, &[]).system);
 }
 
 fn scenario(title: &str, said: &str, persona: &Persona, llm: FakeLlm) {

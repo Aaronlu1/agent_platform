@@ -43,4 +43,4 @@ pub use port::{
     Body, BodyState, Ear, Heard, Intent, Llm, LlmOutcome, Msg, NoEar, NoNotebook, NoVoice, Note, NoteSource, Notebook,
     Param, ParamKind, Role, ToolCall, ToolSpec, Value, Voice,
 };
-pub use prompt::{system_prompt, Persona};
+pub use prompt::{briefing, Briefing, Persona};

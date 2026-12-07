@@ -19,7 +19,6 @@
 //! | `403 AccessDenied.Unpurchased` | key 对，但**这个模型没额度**（没充值 / 没领免费额度 / 没实名认证）|
 
 use brain_core::port::{Llm, Msg};
-use brain_core::tools;
 use brain_device::{CurlTransport, LlmHttp};
 
 fn main() {
@@ -48,8 +47,10 @@ fn main() {
     println!();
 
     // ── ② 带工具表 —— 验大脑的命门 ──
+    // ⚠️ 工具表**由场景给**（这里是「小小白」那份样例）—— ⛔ core 里没有默认的那张。
+    let catalog = brain_device::fake::xiaoxiaobai();
     println!("── ② 带工具表（问它会不会调 robot_walk）──");
-    match llm.chat(&[Msg::user("往前走两步")], tools::TOOLS) {
+    match llm.chat(&[Msg::user("往前走两步")], &catalog.tools) {
         Ok(out) => {
             if out.text.trim().is_empty() {
                 println!("（它没说话）");

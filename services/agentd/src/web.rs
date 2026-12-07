@@ -294,10 +294,11 @@ mod tests {
     use super::*;
     use crate::http::parse_request;
     use brain_core::port::Value;
+    use brain_device::fake::xiaoxiaobai;
     use brain_device::{FakeBody, FakeLlm};
 
     fn app() -> App<FakeLlm, FakeBody> {
-        App::without_notebook(brain_core::prompt::Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new())
+        App::without_notebook(brain_core::prompt::Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new(), xiaoxiaobai())
     }
 
     fn get(path: &str) -> Request {
@@ -371,7 +372,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("agp-web-learn-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let nb = brain_device::FileNotebook::open(&path).unwrap();
-        let a = App::new(brain_core::prompt::Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb);
+        let a = App::new(brain_core::prompt::Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb, xiaoxiaobai());
 
         let res = web(&a, &post_form("/learn", "title=%E4%BF%9D%E5%85%BB&text=%E6%AF%8F%E4%B8%89%E4%B8%AA%E6%9C%88%E4%B8%8A%E6%B2%B9"));
         assert_eq!(res.status, 200);
@@ -389,7 +390,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("agp-web-empty-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let nb = brain_device::FileNotebook::open(&path).unwrap();
-        let a = App::new(brain_core::prompt::Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb);
+        let a = App::new(brain_core::prompt::Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb, xiaoxiaobai());
 
         let res = web(&a, &post_form("/learn", "title=x&text=++"));
         assert!(res.body_str().contains("资料内容是空的"), "{}", res.body_str());
@@ -421,6 +422,7 @@ mod tests {
             brain_core::prompt::Persona::default(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
+            xiaoxiaobai(),
         );
         let res = web(&a, &post_form("/chat", "message=%E8%B5%B0"));
         assert!(res.body_str().contains("下发给小脑"), "意图没摆出来：{}", res.body_str());
@@ -432,6 +434,7 @@ mod tests {
             brain_core::prompt::Persona::default(),
             FakeLlm::calls("robot_fly", vec![]),
             FakeBody::new(),
+            xiaoxiaobai(),
         );
         let res = web(&a, &post_form("/chat", "message=%E9%A3%9E"));
         assert!(res.body_str().contains("被拒"), "被拒没摆出来：{}", res.body_str());

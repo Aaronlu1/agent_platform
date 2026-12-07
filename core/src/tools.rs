@@ -1,265 +1,242 @@
-//! 工具表 + **安全门**。
+//! 安全门（**工具调用 → 意图**）+ 一个身体会什么（[`Catalog`]）。
 //!
-//! ⭐ 模型说的话到这里就截止了：`action_of()` 是**唯一**能把"工具调用"变成"意图"的地方。
-//!    过不去就 `Err`，⛔ **绝不产生"半个意图"**。
+//! # ⭐⭐ 这个文件原来有一张**写死的工具表**，现在**没有了**
 //!
-//! ## ⭐⭐ 一个来源，两处用（这条是本文件的重点）
+//! 🧪 2026-12-07 之前，这里是 `pub const TOOLS: &[ToolSpec] = &[…]` ——
+//!    里面写着 `robot_walk` / `robot_gesture` / `MODES = [stand, walk, skate, …]` /
+//!    `GESTURES = [wave, bow, heart, …]`，还有一句
+//!    「用**双臂和头**做一个拟人动作」。
 //!
-//! ```text
-//!                    ┌──────────────────┐
-//!                    │  TOOLS 的参数表   │  ← 唯一来源
-//!                    └────────┬─────────┘
-//!              ┌──────────────┴──────────────┐
-//!              ▼                             ▼
-//!   模型的 JSON Schema                安全门的校验
-//!   （device 那边转出来）             （ToolSpec::check）
-//! ```
+//! ⚠️ 那**全是"双足 + 双臂"那个身体形态的词汇** —— 而 `core` 的规矩是
+//!    「**换设备、换平台都不改**」。
+//!    ⇒ ⛔ **"场景假设"混进了"平台层"**（起因：用户说"后续的硬件会有差异"）。
 //!
-//! ⛔ **两处各写一份的话，加了参数忘了校验 = 静默放行** ——
-//!    模型可以塞一个没校验的值进来，而没人会发现。
-//! ⭐ 所以本文件末尾有一条**机械判据**：扫全表，逐个参数弄坏一次，
-//!    **每个都必须被拒**。加了工具/参数而没接上校验，那条测试当场红。
+//! ⇒ 现在这份文件里：
 //!
-//! ## ⚠️ 分工（这条容易搞混，写下来）
-//!
-//! | 谁校验什么 | 在哪 |
+//! | 留在这儿 | 搬走了 |
 //! |---|---|
-//! | **大脑自己的契约**：归一化区间 `-1..1` · 模式白名单 · 时长上限 | ⭐ 这里（参数表） |
-//! | **物理与训练分布**：`-1` 对应多少 m/s · 超了会不会摔 · 电量够不够 | **小脑**（它才是最后那道闸） |
+//! | ⭐ [`action_of`]（安全门）· [`Catalog`]（**类型**） | ⛔ 那张工具表本身 ⇒ **场景**给 |
+//! | ⭐ 那三种**平台能力**（读状态/记/查）的**去处** | ⛔ `MODES` / `GESTURES` / 工具名 |
 //!
-//! ⛔ 两边都要有 —— 这不是重复，是**两道不同的闸**。
+//! ⭐ **判据**：`core/src/` 里**不许出现形态名词**（`hand`/`arm`/`leg`/`walk`/`head`…）——
+//!    🧪 它是 `tools/check-layers.sh` 的 **D 条**（在 `make check` 里），
+//!    而且**负向验过**（往 core 里塞一个 `"robot_walk"` ⇒ 退出码 **2** 并报出那一行）。
+//!
+//! # ⚠️ 这一刀把什么**搬到了场景**
+//!
+//! 原来 `action_of` 里那 **37 行** `match call.name.as_str() { "robot_walk" => … }` ——
+//! ⛔ **不是消失了，是搬到了 [`crate::port::Body`] 的实现里**。
+//! ⭐ **那才是它该在的地方**："走"是什么意思，只有**懂那个身体的人**知道。
 
-use crate::port::{Intent, Param, ParamKind, ToolCall, ToolSpec};
+use crate::port::{Intent, Param, ParamKind, ToolCall, ToolKind, ToolSpec};
 
-/// 允许的运动模式 —— ⛔ **白名单**。
+/// ⭐ **一个身体会什么** —— ⚠️ **场景给的**。
 ///
-/// ⚠️ 这张表同时是：`robot_set_mode` 的 `enum` 参数 + 校验用的白名单。同一个常量。
-pub const MODES: &[&str] = &["stand", "walk", "skate", "gymnastics", "peek"];
-
-/// 一期认识的手势。
-///
-/// ⚠️ **这张表是暂定的** —— 真正的手势库（几十种拟人动作）还没搬过来。
-///    到时候换掉这里就行，⛔ 别处不用动（因为参数表是唯一来源）。
-pub const GESTURES: &[&str] = &["wave", "bow", "heart", "cheer", "stretch", "random"];
-
-/// 归一化速度的区间。⚠️ 这是**大脑自己的契约**，不是物理量。
-const UNIT: ParamKind = ParamKind::Num { min: -1.0, max: 1.0 };
-/// 单次行走的时长区间 [秒]。
-const SECONDS: ParamKind = ParamKind::Num { min: 0.5, max: 10.0 };
-
-const P_VX: Param = Param {
-    name: "vx",
-    desc: "前后：正数向前，负数向后（-1..1 的比例）",
-    kind: UNIT,
-    required: false,
-};
-const P_VY: Param = Param {
-    name: "vy",
-    desc: "左右：正数向左，负数向右（-1..1 的比例）",
-    kind: UNIT,
-    required: false,
-};
-const P_VTHETA: Param = Param {
-    name: "vtheta",
-    desc: "转向：正数逆时针，负数顺时针（-1..1 的比例）",
-    kind: UNIT,
-    required: false,
-};
-const P_SECONDS: Param = Param {
-    name: "seconds",
-    desc: "走多久（秒），0.5–10",
-    kind: SECONDS,
-    required: true,
-};
-
-/// 给模型看的工具表。
-///
-/// ⚠️ 加工具时问一句：**它是不是又要动身体？**
-///    动身体的话，[`action_of`] 里必须同时有一条，否则它是个"说了不做"的工具。
-pub const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        name: "robot_get_status",
-        desc: "读机器人当前的运动模式与电量。（只读，不动身体）",
-        params: &[],
-    },
-    ToolSpec {
-        name: "robot_set_mode",
-        desc: "切换运动模式：stand 站立保持 · walk 行走模式（之后用 robot_walk 移动）· \
-               skate 滑行（只能向前和转弯）· gymnastics 广播体操（约 46 秒，做完回到原地站着）· \
-               peek 偷看（约 15 秒，做完回到行走模式）。",
-        params: &[Param {
-            name: "mode",
-            desc: "要切到哪个模式",
-            kind: ParamKind::Pick(MODES),
-            required: true,
-        }],
-    },
-    ToolSpec {
-        name: "robot_walk",
-        desc: "以给定速度走一段时间后停下。不填的速度按 0 算。",
-        params: &[P_VX, P_VY, P_VTHETA, P_SECONDS],
-    },
-    ToolSpec {
-        name: "robot_gesture",
-        desc: "用双臂和头做一个拟人动作（打招呼、表达情绪等）。",
-        params: &[Param {
-            name: "name",
-            desc: "做哪个动作",
-            kind: ParamKind::Pick(GESTURES),
-            required: true,
-        }],
-    },
-    ToolSpec {
-        name: "robot_stop",
-        desc: "立即停止行走，原地站立。",
-        params: &[],
-    },
-    ToolSpec {
-        name: "robot_estop",
-        desc: "急停：立刻卸力。只在明确要求或明显危险时用。",
-        params: &[],
-    },
-    // ── 笔记本（⛔ 不动身体）──
-    ToolSpec {
-        name: "memory_save",
-        desc: "把一条**关于用户的长期信息**记下来（名字、喜好、习惯、约定、重要日期）。\
-               一次一条，简短（不超过 30 字左右）。⛔ 不要拿它记流水账或闲聊内容。",
-        params: &[Param {
-            name: "text",
-            desc: "要记住的那一句",
-            kind: ParamKind::Text,
-            required: true,
-        }],
-    },
-    ToolSpec {
-        name: "recall",
-        desc: "在**长期记忆**和**知识库**里查找。用户问起以前说过、聊过、存过的事时用。\
-               查不到就如实说没查到 —— ⛔ 不要凭印象编一个。",
-        params: &[Param {
-            name: "query",
-            desc: "要找的事的关键词（简短、具体）",
-            kind: ParamKind::Text,
-            required: true,
-        }],
-    },
-];
-
-/// 按名字找工具。
-pub fn find(name: &str) -> Option<&'static ToolSpec> {
-    TOOLS.iter().find(|t| t.name == name)
+/// ⚠️ 它住在 `core` 只是**因为类型要有个家** —— 里面**一个具体的身体都没有**。
+///    小小白那份在 `device::fake`（⚠️ 它是**一个样例**，⛔ 不是平台的规定）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Catalog {
+    /// ⭐ **写进提示词的"这个身体是什么样"**。
+    ///
+    /// ⚠️⚠️ **形态假设全归它** —— 比如"我有个屏幕和一对小手臂""我能走路但不会飞"。
+    ///    ⛔ 原来这句话写死在 [`crate::prompt`] 里（"行走前机器人必须先站立"）——
+    ///    那对**轮式或固定桌面**的机器人**根本不成立**。
+    pub body_hint: String,
+    pub tools: Vec<ToolSpec>,
 }
 
-/// 这个工具会不会**动身体**？
-///
-/// ⚠️ 加工具时要回来判一次 —— 判错的症状是"关掉了还能动"或"该能动的动不了"。
-/// ⭐ 有判据钉着：`每个工具都判过动不动身体`（本文件末尾）。
-pub fn moves_body(name: &str) -> bool {
-    match name {
-        // ⛔ 急停**不算**"动身体" —— 它是安全出口，⛔ 永远不许被裁掉。
-        //    （"关掉身体控制"是"别自己乱动"，不是"连停都不许停"。）
-        "robot_estop" => false,
-        "robot_set_mode" | "robot_walk" | "robot_gesture" | "robot_stop" => true,
-        // 只读的、记笔记的：都不算
-        _ => false,
+impl Catalog {
+    /// ⭐ **平台自己的能力工具** —— ⚠️ **所有场景都一样**，⛔ 不需要每个场景各写一遍。
+    ///
+    /// ⚠️ 判据：这三件**与身体形态无关**（读身体状态 / 记事 / 查资料）——
+    ///    换个身体（有没有手、轮式还是双足）**它们一个字都不用改**。
+    ///    ⇒ ⭐ 所以它们**留在这儿是对的**；⛔ 不是"又混进了形态假设"。
+    pub fn platform_tools() -> Vec<ToolSpec> {
+        vec![
+            ToolSpec {
+                name: "robot_get_status",
+                desc: "读机器人当前的运动模式与电量。（只读，不动身体）",
+                params: &[],
+                kind: ToolKind::Status,
+                estop: false,
+            },
+            ToolSpec {
+                name: "memory_save",
+                desc: "把一条**关于用户的长期信息**记下来（名字、喜好、习惯、约定、重要日期）。\
+                       一次一条，简短（不超过 30 字左右）。⛔ 不要拿它记流水账或闲聊内容。",
+                params: &[Param { name: "text", desc: "要记住的那一句", kind: ParamKind::Text, required: true }],
+                kind: ToolKind::Remember,
+                estop: false,
+            },
+            ToolSpec {
+                name: "recall",
+                desc: "在**长期记忆**和**知识库**里查找。用户问起以前说过、聊过、存过的事时用。\
+                       查不到就如实说没查到 —— ⛔ 不要凭印象编一个。",
+                params: &[Param {
+                    name: "query",
+                    desc: "要找的事的关键词（简短、具体）",
+                    kind: ParamKind::Text,
+                    required: true,
+                }],
+                kind: ToolKind::Recall,
+                estop: false,
+            },
+        ]
+    }
+
+    /// ⭐ **组装一份目录**：平台那几件（[`Catalog::platform_tools`]）+ **这个身体会的**。
+    ///
+    /// ⚠️ `body_hint` 是**写进提示词的"这个身体是什么样"** —— ⚠️ **形态假设全归它**。
+    ///    ⛔ 它**不能为空**：空着的话模型不知道自己的身体长什么样，会开始编。
+    pub fn new(body_hint: impl Into<String>, body_tools: Vec<ToolSpec>) -> Self {
+        let mut tools = Self::platform_tools();
+        tools.extend(body_tools);
+        Self { body_hint: body_hint.into(), tools }
+    }
+
+    /// 按开关裁剪。
+    ///
+    /// ⛔ **急停永远留着** —— "关掉身体控制"的意思是"**别自己乱动**"，
+    ///    ⛔ 不是"**连停都不许停**"。
+    pub fn enabled(&self, can_move: bool) -> Vec<ToolSpec> {
+        self.tools
+            .iter()
+            .filter(|t| can_move || !t.moves_body())
+            .cloned()
+            .collect()
+    }
+
+    pub fn find(&self, name: &str) -> Option<&ToolSpec> {
+        self.tools.iter().find(|t| t.name == name)
     }
 }
 
-/// 按开关裁剪工具表。
-///
-/// ⭐ **提示词和工具表要用同一个开关** —— 提示词里写着"你可以走路"、
-///    而工具表里没有走路工具 = 模型会开始编。
-/// ⚠️ `can_move = false` 时 [`TOOLS`] 里的**动身体**那些被拿掉，
-///    **只读的和急停留着**。
-pub fn enabled(can_move: bool) -> Vec<ToolSpec> {
-    TOOLS
-        .iter()
-        .copied()
-        .filter(|t| can_move || !moves_body(t.name))
-        .collect()
+impl ToolSpec {
+    /// ⭐ **它会不会动身体**（裁剪开关按它判）。
+    ///
+    /// ⚠️ 急停**不算** —— 见 [`Catalog::enabled`] 的注释。
+    pub fn moves_body(&self) -> bool {
+        self.kind == ToolKind::Body && !self.estop
+    }
 }
 
 /// 一次工具调用的**去处**。
+///
+/// ⚠️ 四个里**只有 [`Action::Act`] 是场景的** —— 其余三个是**平台自己的能力**。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// 要动身体 —— 产生一个意图。
-    Move(Intent),
-    /// 只读机器人状态 —— 不动身体，回一段话给模型。
+    /// ⭐ **场景的一个动作**（含急停）—— 转给 [`crate::port::Body`]。
+    Act(Intent),
+    /// 读身体状态（[`crate::port::Body::state`]）—— ⭐ 平台能力。
     ReadStatus,
-    /// 记一条关于用户的长期事实（⛔ 不动身体）。
+    /// 记一条 —— ⭐ 平台能力。
     Remember,
-    /// 查记忆 / 知识库（⛔ 不动身体）。
+    /// 查 —— ⭐ 平台能力。
     Recall,
 }
 
-/// ⭐ **安全门**：工具调用 → 去处。不合法就 `Err`。
+/// ⭐⭐ **安全门**：工具调用 → 去处。不合法就 `Err`。
 ///
-/// 顺序很重要：**先查表（[`ToolSpec::check`]），再解读**。
+/// # 现在只剩**两道**（原来是三道）
+///
+/// | | 查什么 | 哪儿来的 |
+/// |---|---|---|
+/// | **1** | 工具名**在不在表里** | 场景给的那张表 |
+/// | **2** | 参数合不合法 | ⭐ [`ToolSpec::check`] —— **从参数表机械来的** |
+/// | ~~3~~ | ~~这个动作是什么意思~~ | ⛔ **没了** —— 那是场景的 `Body::command` 的事 |
+///
+/// ⭐ 少了第 3 道 ⇒ **"加了工具忘了改 `action_of`"那个坑从根上没了**
+/// （原来是"两张表要对上"，现在是"一张表"）。
+///
 /// ⛔ 两条不许破的：
 /// 1. **未知工具名要拒** —— 不然模型的幻觉会变成一个"看起来做了"的结果
 /// 2. **急停永远不被挡** —— 它是安全出口，⛔ 不许有任何前置条件
-///    （⚠️ 它本来也就没有参数，所以参数校验挡不到它）
-pub fn action_of(call: &ToolCall) -> Result<Action, String> {
-    let spec = find(&call.name).ok_or_else(|| format!("没有这个工具「{}」", call.name))?;
+pub fn action_of(tools: &[ToolSpec], call: &ToolCall) -> Result<Action, String> {
+    let spec = tools
+        .iter()
+        .find(|t| t.name == call.name)
+        .ok_or_else(|| format!("没有这个工具「{}」", call.name))?;
 
-    // ⭐ 第一道：参数（只查那一张表 —— schema 和校验同一份来源）
+    // ⛔ **安全出口**：⚠️ 连参数都不查（它本来就没有参数）—— 它不许有任何前置条件
+    if spec.estop {
+        return Ok(Action::Act(Intent::Estop));
+    }
+
+    // ⭐ 参数校验（只查那张参数表 —— schema 和校验**同一份来源**）
     spec.check(call)?;
 
-    // 第二道：解读成意图
-    match call.name.as_str() {
-        "robot_get_status" => Ok(Action::ReadStatus),
-
-        "robot_set_mode" => {
-            let name = required_str(call, "mode")?;
-            Ok(Action::Move(Intent::SetMode { name }))
-        }
-
-        "robot_walk" => Ok(Action::Move(Intent::Walk {
-            vx: call.num("vx").unwrap_or(0.0),
-            vy: call.num("vy").unwrap_or(0.0),
-            wtheta: call.num("vtheta").unwrap_or(0.0),
-            seconds: call.num("seconds").ok_or("seconds 缺失（⚠️ 校验漏了？）")?,
-        })),
-
-        "robot_gesture" => Ok(Action::Move(Intent::Gesture { name: required_str(call, "name")? })),
-
-        "robot_stop" => Ok(Action::Move(Intent::Stop)),
-
-        // ⛔ 安全出口：**没有任何前置条件**
-        "robot_estop" => Ok(Action::Move(Intent::Estop)),
-
-        // ── 笔记本（不动身体）──
-        "memory_save" => Ok(Action::Remember),
-        "recall" => Ok(Action::Recall),
-
-        // 表里有、但这里没接 —— 说明有人加了工具忘了改这儿
-        other => Err(format!("工具「{other}」还没接上（加了工具忘了改 action_of？）")),
-    }
+    Ok(match spec.kind {
+        // ⭐ **场景的动作**：core ⛔ 不认识它，原样转下去
+        ToolKind::Body => Action::Act(Intent::Act { name: call.name.clone(), args: call.args.clone() }),
+        ToolKind::Status => Action::ReadStatus,
+        ToolKind::Remember => Action::Remember,
+        ToolKind::Recall => Action::Recall,
+    })
 }
 
-/// 取一个必填的字符串参数。
-///
-/// ⚠️ 走到这儿 `check` 已经查过了，正常**取不到** ——
-///    但 ⛔ 不用 `unwrap()`：大脑里 panic 是不能接受的，宁可回一个明确的内部错误。
-fn required_str(call: &ToolCall, key: &str) -> Result<String, String> {
-    call.text(key).map(str::to_string).ok_or_else(|| format!("{key} 缺失（⚠️ 校验漏了？）"))
-}
-
-// ─────────────────────── ⭐ 判据：schema 和校验不许漂 ───────────────────────
+// ─────────────────────── 判据：schema 和校验不许漂 ───────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::port::Value;
+    use crate::port::{Param, ParamKind, Value};
+
+    /// ⚠️ **判据用的**工具表 —— ⛔ 它**不在 `core` 的非测试代码里**（那才是这一刀的目的）。
+    /// ⭐ 这里随便造几个"长得像那么回事"的名字就够，因为它们对 `core` **没有意义**。
+    const T_MODES: &[&str] = &["one", "two", "three"];
+    const T_GESTURES: &[&str] = &["a", "b"];
+
+    const P_SECONDS: Param = Param {
+        name: "seconds",
+        desc: "多久",
+        kind: ParamKind::Num { min: 0.5, max: 10.0 },
+        required: true,
+    };
+    const P_SPEED: Param = Param {
+        name: "v",
+        desc: "多快",
+        kind: ParamKind::Num { min: -1.0, max: 1.0 },
+        required: false,
+    };
+    const P_MODE: Param = Param {
+        name: "mode",
+        desc: "哪个模式",
+        kind: ParamKind::Pick(T_MODES),
+        required: true,
+    };
+    const P_PICK: Param = Param {
+        name: "name",
+        desc: "哪个",
+        kind: ParamKind::Pick(T_GESTURES),
+        required: true,
+    };
+    const P_TEXT: Param = Param {
+        name: "text",
+        desc: "一句话",
+        kind: ParamKind::Text,
+        required: true,
+    };
+
+    fn tools() -> Vec<ToolSpec> {
+        vec![
+            ToolSpec { name: "go", desc: "动一动", params: &[P_SPEED, P_SECONDS], kind: ToolKind::Body, estop: false },
+            ToolSpec { name: "pose", desc: "摆个姿势", params: &[P_PICK], kind: ToolKind::Body, estop: false },
+            ToolSpec { name: "shape", desc: "换个形状", params: &[P_MODE], kind: ToolKind::Body, estop: false },
+            ToolSpec { name: "halt", desc: "停", params: &[], kind: ToolKind::Body, estop: false },
+            ToolSpec { name: "panic", desc: "急停", params: &[], kind: ToolKind::Body, estop: true },
+            ToolSpec { name: "peek", desc: "读状态", params: &[], kind: ToolKind::Status, estop: false },
+            ToolSpec { name: "note", desc: "记一条", params: &[P_TEXT], kind: ToolKind::Remember, estop: false },
+            ToolSpec { name: "lookup", desc: "查", params: &[P_TEXT], kind: ToolKind::Recall, estop: false },
+        ]
+    }
 
     /// 造一个**全都合法**的调用 —— 判据从它出发，每次只弄坏一处。
     fn valid_call(spec: &ToolSpec) -> ToolCall {
         let mut c = ToolCall::new(spec.name);
         for p in spec.params {
             let v = match p.kind {
-                // ⚠️ 取下界：区间是闭的，所以它一定合法
                 ParamKind::Num { min, .. } => Value::Num(min),
                 ParamKind::Pick(list) => Value::Str(list[0].to_string()),
-                // ⚠️ 自由文本：非空就行
                 ParamKind::Text => Value::Str("测试用的".to_string()),
             };
             c = c.arg(p.name, v);
@@ -267,46 +244,108 @@ mod tests {
         c
     }
 
+    // ── ⭐ 平台能力那三种：去处由 `kind` 定，⛔ 不由名字猜 ──
+
+    #[test]
+    fn 四种去处各自走对() {
+        let t = tools();
+        let go = t.iter().find(|s| s.name == "go").unwrap();
+        assert!(matches!(action_of(&t, &valid_call(go)), Ok(Action::Act(Intent::Act { .. }))));
+        let peek = t.iter().find(|s| s.name == "peek").unwrap();
+        assert_eq!(action_of(&t, &valid_call(peek)).unwrap(), Action::ReadStatus);
+        let note = t.iter().find(|s| s.name == "note").unwrap();
+        assert_eq!(action_of(&t, &valid_call(note)).unwrap(), Action::Remember);
+        let lookup = t.iter().find(|s| s.name == "lookup").unwrap();
+        assert_eq!(action_of(&t, &valid_call(lookup)).unwrap(), Action::Recall);
+    }
+
+    #[test]
+    fn 场景动作原样转下去_core_不认识它() {
+        // ⭐⭐ 这条是这一刀的核心：`core` **不知道** "go" 是什么意思 ——
+        //    它只把名字和参数**原样**包给 `Body`。
+        let t = tools();
+        let go = t.iter().find(|s| s.name == "go").unwrap();
+        match action_of(&t, &valid_call(go)).unwrap() {
+            Action::Act(Intent::Act { name, args }) => {
+                assert_eq!(name, "go");
+                assert!(args.iter().any(|(k, _)| k == "seconds"), "参数要原样带过去：{args:?}");
+            }
+            other => panic!("应该是原样转下去的 Act，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 急停永远不被挡_而且不许有前置条件() {
+        let t = tools();
+        // ⚠️ 空参数也算数（它本来就没参数）—— 而且**连参数表都不查**
+        assert_eq!(action_of(&t, &ToolCall::new("panic")).unwrap(), Action::Act(Intent::Estop));
+    }
+
+    #[test]
+    fn 未知工具名被拒() {
+        let err = action_of(&tools(), &ToolCall::new("nope")).unwrap_err();
+        assert!(err.contains("没有这个工具"), "{err}");
+    }
+
+    // ── ⭐ 裁剪：急停不跟着开关走 ──
+
+    #[test]
+    fn 关掉身体控制之后_只读的和急停还在() {
+        let c = Catalog { body_hint: "测试".into(), tools: tools() };
+        let kept: Vec<&str> = c.enabled(false).iter().map(|t| t.name).collect();
+
+        assert!(kept.contains(&"panic"), "⛔ 急停被裁掉了 —— 它是安全出口");
+        assert!(kept.contains(&"peek"), "读状态的该留着");
+        assert!(kept.contains(&"note") && kept.contains(&"lookup"), "记事/查资料不动身体，该留着");
+        for gone in ["go", "pose", "shape", "halt"] {
+            assert!(!kept.contains(&gone), "⛔ {gone} 没被裁掉");
+        }
+    }
+
+    #[test]
+    fn 开着的时候一个工具都不少() {
+        let c = Catalog { body_hint: "测试".into(), tools: tools() };
+        assert_eq!(c.enabled(true).len(), tools().len());
+    }
+
+    // ── ⭐⭐ "不许漂"：扫全表，逐个参数弄坏 ──
+
     #[test]
     fn 每个工具的合法调用都能过() {
-        for spec in TOOLS {
+        let t = tools();
+        for spec in &t {
             assert!(spec.check(&valid_call(spec)).is_ok(), "{} 的合法调用被拒了", spec.name);
         }
     }
 
     #[test]
     fn 每个工具都能被解读成动作() {
-        for spec in TOOLS {
-            assert!(action_of(&valid_call(spec)).is_ok(), "{} 没接进 action_of", spec.name);
+        let t = tools();
+        for spec in &t {
+            assert!(action_of(&t, &valid_call(spec)).is_ok(), "{} 没接进 action_of", spec.name);
         }
     }
 
-    // ── ⭐⭐ 下面两条是"不许漂"的核心：扫全表，逐个参数弄坏 ──
-
     #[test]
     fn 必填缺了必须被拒_每个工具逐个验() {
-        for spec in TOOLS {
+        let t = tools();
+        for spec in &t {
             for p in spec.params.iter().filter(|p| p.required) {
                 let mut c = valid_call(spec);
                 c.args.retain(|(k, _)| k != p.name);
-                assert!(
-                    spec.check(&c).is_err(),
-                    "⛔ {}.{} 是必填，缺了竟然过了",
-                    spec.name,
-                    p.name
-                );
+                assert!(spec.check(&c).is_err(), "⛔ {}.{} 是必填，缺了竟然过了", spec.name, p.name);
             }
         }
     }
 
     #[test]
     fn 越界或白名单外的值必须被拒_每个参数逐个验() {
-        for spec in TOOLS {
+        let t = tools();
+        for spec in &t {
             for p in spec.params {
                 let bad: Value = match p.kind {
-                    ParamKind::Num { max, .. } => Value::Num(max + 1.0), // 上界之外
+                    ParamKind::Num { max, .. } => Value::Num(max + 1.0),
                     ParamKind::Pick(_) => Value::Str("绝对不存在的值".to_string()),
-                    // ⚠️ 自由文本的"坏值"是**空串**（`check` 就该把它拒掉）
                     ParamKind::Text => Value::Str("   ".to_string()),
                 };
                 let mut c = valid_call(spec);
@@ -315,19 +354,15 @@ mod tests {
                         pair.1 = bad.clone();
                     }
                 }
-                assert!(
-                    spec.check(&c).is_err(),
-                    "⛔ {}.{} 喂了坏值竟然过了",
-                    spec.name,
-                    p.name
-                );
+                assert!(spec.check(&c).is_err(), "⛔ {}.{} 喂了坏值竟然过了", spec.name, p.name);
             }
         }
     }
 
     #[test]
     fn 不认识的参数必须被拒() {
-        for spec in TOOLS {
+        let t = tools();
+        for spec in &t {
             let c = valid_call(spec).arg("瞎编的参数", Value::Num(1.0));
             assert!(spec.check(&c).is_err(), "⛔ {} 收了不认识的参数", spec.name);
         }
@@ -335,77 +370,43 @@ mod tests {
 
     #[test]
     fn 类型不对必须被拒() {
-        // robot_walk 的 seconds 要数字，给字符串
-        let c = ToolCall::new("robot_walk").arg("seconds", Value::Str("两秒".to_string()));
-        let err = action_of(&c).unwrap_err();
-        assert!(err.contains("要的是数字"), "实际：{err}");
-
-        // robot_set_mode 的 mode 要字符串，给数字
-        let c = ToolCall::new("robot_set_mode").arg("mode", Value::Num(1.0));
-        let err = action_of(&c).unwrap_err();
-        assert!(err.contains("要的是字符串"), "实际：{err}");
+        let t = tools();
+        let c = ToolCall::new("go").arg("seconds", Value::Str("两秒".to_string()));
+        assert!(action_of(&t, &c).unwrap_err().contains("要的是数字"));
+        let c = ToolCall::new("shape").arg("mode", Value::Num(1.0));
+        assert!(action_of(&t, &c).unwrap_err().contains("要的是字符串"));
     }
 
     #[test]
-    fn 未知工具名被拒() {
-        let err = action_of(&ToolCall::new("robot_fly")).unwrap_err();
-        assert!(err.contains("没有这个工具"), "实际：{err}");
+    fn 不填的可选参数按零算() {
+        let t = tools();
+        let c = ToolCall::new("go").arg("seconds", Value::Num(2.0));
+        assert!(action_of(&t, &c).is_ok());
+    }
+
+    // ── ⭐ 这张表是**场景给的** ⇒ 加动作不用改 core ──
+
+    #[test]
+    fn 换一张表就是换一个身体() {
+        // ⭐ 这条钉的是"**加/换动作不碰 core**"：
+        //    同一个 `action_of`，换一张表 ⇒ 认的动作就变了。
+        let mut t = tools();
+        t.push(ToolSpec {
+            name: "wag",
+            desc: "摇尾巴",
+            params: &[],
+            kind: ToolKind::Body,
+            estop: false,
+        });
+        let c = ToolCall::new("wag");
+        assert!(action_of(&t, &c).is_ok(), "新加的动作 core 该照单全收");
+        // ⚠️ 而**没有那张表**的时候，同一个名字是不认识的
+        let smaller: Vec<ToolSpec> = tools().into_iter().filter(|s| s.name != "go").collect();
+        assert!(action_of(&smaller, &valid_call(&tools()[0])).is_err(), "表里没有就不该认");
     }
 
     #[test]
-    fn 不填的速度按零算() {
-        // ⭐ 模型只说"往前走"时不该报错 —— 可选参数缺席是合法的
-        let c = ToolCall::new("robot_walk").arg("seconds", Value::Num(2.0));
-        match action_of(&c).unwrap() {
-            Action::Move(Intent::Walk { vx, vy, wtheta, seconds }) => {
-                assert_eq!((vx, vy, wtheta, seconds), (0.0, 0.0, 0.0, 2.0));
-            }
-            other => panic!("应该是 Walk，实际 {other:?}"),
-        }
-    }
-
-    #[test]
-    fn 急停没有参数_也永远不被参数校验挡() {
-        match action_of(&ToolCall::new("robot_estop")).unwrap() {
-            Action::Move(Intent::Estop) => {}
-            other => panic!("应该是 Estop，实际 {other:?}"),
-        }
-    }
-
-    // ── 裁剪开关 ──
-
-    #[test]
-    fn 动不动身体的判断和真实行为对得上() {
-        // ⭐ 这条把"分类"钉在"行为"上 —— 加了新工具却忘了判，
-        //    或者判反了，这里当场红。
-        for spec in TOOLS {
-            let really_moves = matches!(action_of(&valid_call(spec)), Ok(Action::Move(_)));
-            // ⛔ 急停是唯一例外：它确实产生一个 Move 意图，但**不算"动身体"**
-            //    —— 它是安全出口，不许被裁掉。
-            let expect = really_moves && spec.name != "robot_estop";
-            assert_eq!(
-                moves_body(spec.name),
-                expect,
-                "⛔ {} 的 moves_body 判错了（真实行为是 {really_moves}）",
-                spec.name
-            );
-        }
-    }
-
-    #[test]
-    fn 关掉身体控制之后_只读的和急停还在() {
-        let kept: Vec<&str> = enabled(false).iter().map(|t| t.name).collect();
-
-        assert!(kept.contains(&"robot_estop"), "⛔ 急停被裁掉了 —— 它是安全出口");
-        assert!(kept.contains(&"robot_get_status"), "只读的该留着");
-
-        for gone in ["robot_walk", "robot_set_mode", "robot_gesture", "robot_stop"] {
-            assert!(!kept.contains(&gone), "⛔ {gone} 没被裁掉");
-        }
-    }
-
-    #[test]
-    fn 开着的时候一个工具都不少() {
-        assert_eq!(enabled(true).len(), TOOLS.len());
+    fn 空表啥也不认() {
+        assert!(action_of(&[], &ToolCall::new("anything")).is_err());
     }
 }

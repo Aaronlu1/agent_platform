@@ -12,9 +12,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use brain_core::port::{Body, Ear, Heard, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec, Voice};
-use brain_core::prompt::{system_prompt, Persona};
-use brain_core::{tools, Brain, TurnReport};
+use brain_core::port::{Body, Ear, Heard, Intent, Llm, Note, NoNotebook, Notebook, Role, Value, Voice};
+use brain_core::prompt::{briefing, Persona};
+use brain_core::tools::Catalog;
+use brain_core::{Brain, TurnReport};
 use brain_device::json::{self, Json};
 
 // ⚠️ 切那一刀之后，`html_escape` / `url_encode` **只归网页用** ⇒ 不在这边 import 了。
@@ -37,7 +38,12 @@ struct State<L: Llm, B: Body, N: Notebook> {
 /// （它有**路径**，⛔ 不该有个"默认路径"这种悄悄生效的东西）。
 pub struct App<L: Llm, B: Body, N: Notebook = NoNotebook> {
     persona: Persona,
-    tools: Vec<ToolSpec>,
+    /// ⭐ **这个身体的目录**（它是什么样 + 它会什么）。
+    ///
+    /// ⚠️ 原来是 `tools: Vec<ToolSpec>` —— 但那丢了 `body_hint`（"这个身体是什么样"），
+    ///    于是提示词和工具表得**两处各自算**。
+    ///    ⇒ ⭐ 现在持有目录，[`briefing`] **一次给两样** ⇒ 对不上那个坑从构造上没了。
+    catalog: Catalog,
     state: Mutex<State<L, B, N>>,
     /// ⭐ **嗓子**（文本 → 语音）。
     ///
@@ -56,15 +62,15 @@ impl<L: Llm, B: Body> App<L, B, NoNotebook> {
     /// ⚠️ 挂在具体类型上是为了**能推断**（同 `Brain::new` 那条注释：
     ///    Rust 的默认类型参数不参与推断）。
     ///    这时记事会**明确回"没配笔记本"**，⛔ 而不是假装记下了。
-    pub fn without_notebook(persona: Persona, llm: L, body: B) -> Self {
-        build_app(persona, llm, body, NoNotebook)
+    pub fn without_notebook(persona: Persona, llm: L, body: B, catalog: Catalog) -> Self {
+        build_app(persona, llm, body, NoNotebook, catalog)
     }
 }
 
 impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
     /// ⭐ `notebook` 必须**显式给** —— ⛔ 不静默拿一个默认的。
-    pub fn new(persona: Persona, llm: L, body: B, notebook: N) -> Self {
-        build_app(persona, llm, body, notebook)
+    pub fn new(persona: Persona, llm: L, body: B, notebook: N, catalog: Catalog) -> Self {
+        build_app(persona, llm, body, notebook, catalog)
     }
 
     /// ⭐ 配一把嗓子（文本 → 语音）。不给就是**没嗓子** ——
@@ -101,8 +107,10 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         let mut st = self.state.lock().map_err(|_| "内部锁坏了".to_string())?;
         // ⭐ 每轮都取一次记忆 —— 上一轮刚记下的那条，这一轮就该带上
         let memories = self.memories_or_warn(&st.brain);
-        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools, &memories);
-        st.brain.refresh_system(prompt);
+        // ⭐ 每轮重拼（状态和记忆都会变）—— ⚠️ 工具表这一轮里**不变**，所以不用重发
+        let persona = &self.persona;
+        let b = briefing(persona, &st.brain.body_state(), &self.catalog, persona.can_move, &memories);
+        st.brain.refresh_system(b.system);
         let report = st.brain.turn(text)?;
         st.last = Some(report.clone());
         Ok(report)
@@ -214,8 +222,10 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
     pub fn reset_conversation(&self) {
         let Ok(mut st) = self.state.lock() else { return };
         let memories = st.brain.notebook().memories().unwrap_or_default();
-        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools, &memories);
-        st.brain.reset_conversation(prompt);
+        // ⭐ 和 `say()` 走**同一个** `briefing` —— ⛔ 不另写一份"重置用"的提示词
+        //    （两份就会漂：重置之后的提示词和平时那一段长得不一样）
+        let b = briefing(&self.persona, &st.brain.body_state(), &self.catalog, self.persona.can_move, &memories);
+        st.brain.reset_conversation(b.system);
         st.last = None;
     }
 
@@ -223,11 +233,12 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
     pub fn prompt_text(&self) -> String {
         let Ok(st) = self.state.lock() else { return "（内部锁坏了）".to_string() };
         let memories = self.memories_or_warn(&st.brain);
-        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools, &memories);
+        let b = briefing(&self.persona, &st.brain.body_state(), &self.catalog, self.persona.can_move, &memories);
+        let prompt = b.system;
         format!(
             "{prompt}\n\n——\n模型看到的工具表（{} 个）：\n{}\n\n——\n记忆（{} 条，都在上面那段里）：\n{}",
-            self.tools.len(),
-            self.tools.iter().map(|t| format!("  {} —— {}", t.name, t.desc)).collect::<Vec<_>>().join("\n"),
+            b.tools.len(),
+            b.tools.iter().map(|t| format!("  {} —— {}", t.name, t.desc)).collect::<Vec<_>>().join("\n"),
             memories.len(),
             if memories.is_empty() {
                 "  （还没有 —— 跟它说点什么，让它用 memory_save 记下来）".to_string()
@@ -382,23 +393,44 @@ fn opt_str(v: Option<String>) -> Json {
 }
 
 /// 组装（两个入口共用这几行）。
-fn build_app<L: Llm, B: Body, N: Notebook>(persona: Persona, llm: L, body: B, notebook: N) -> App<L, B, N> {
-    let tools = tools::enabled(persona.can_move);
-    let prompt = system_prompt(&persona, &body.state(), &tools, &[]);
-    let brain = Brain::new(llm, body, prompt).with_tools(tools.clone()).with_notebook(notebook);
-    App { persona, tools, state: Mutex::new(State { brain, last: None }), voice: None, ear: None }
+fn build_app<L: Llm, B: Body, N: Notebook>(
+    persona: Persona,
+    llm: L,
+    body: B,
+    notebook: N,
+    catalog: Catalog,
+) -> App<L, B, N> {
+    // ⭐ **提示词和工具表一起拿** —— 用的就是同一份开关，⛔ 不可能对不上
+    let b = briefing(&persona, &body.state(), &catalog, persona.can_move, &[]);
+    let brain = Brain::new(llm, body, b.system, b.tools).with_notebook(notebook);
+    App { persona, catalog, state: Mutex::new(State { brain, last: None }), voice: None, ear: None }
 }
 
 /// 把意图说成人话 —— ⛔ 意图是给机器的，页面上要说人话。
+///
+/// ⚠️⚠️ **这一页也不许认动作名** —— `core` 只认识「急停」之后，
+///    这里只能**如实转述**"它要调哪个动作、带什么参数"。
+///    🧪 原来这儿写着 `"robot_walk" => "走 {seconds} 秒"` —— 那是
+///    **把一张身体词汇表又抄了一份**（刚搬走的那张，绕一圈又回来了）。
+///    ⇒ 现在它**不认识任何动作名的意思**：写什么就显示什么。
 pub fn intent_text(i: &Intent) -> String {
     match i {
-        Intent::SetMode { name } => format!("切模式 → {name}"),
-        Intent::Walk { vx, vy, wtheta, seconds } => {
-            format!("走 {seconds} 秒（vx={vx} vy={vy} wtheta={wtheta}）")
-        }
-        Intent::Gesture { name } => format!("做个动作 → {name}"),
-        Intent::Stop => "停下".to_string(),
         Intent::Estop => "⛔ 急停".to_string(),
+        // ⭐ 意思是**场景**知道的（`Body::command`）—— 这里只说"下发了什么"
+        Intent::Act { name, args } if args.is_empty() => format!("动作 → {name}"),
+        Intent::Act { name, args } => {
+            let shown: Vec<String> = args.iter().map(|(k, v)| format!("{k}={}", show(v))).collect();
+            format!("动作 → {name}（{}）", shown.join(" "))
+        }
+    }
+}
+
+/// 一个参数值写成一行 —— ⚠️ **只是给人看的**，⛔ 不是给机器解析的格式。
+fn show(v: &Value) -> String {
+    match v {
+        Value::Num(n) => format!("{n}"),
+        Value::Str(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
     }
 }
 
@@ -413,10 +445,11 @@ mod tests {
     use crate::http::parse_request;
     use brain_core::prompt::Persona;
     use brain_core::port::Value;
+    use brain_device::fake::xiaoxiaobai;
     use brain_device::{FakeBody, FakeLlm};
 
     fn app() -> App<FakeLlm, FakeBody> {
-        App::without_notebook(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new())
+        App::without_notebook(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new(), xiaoxiaobai())
     }
 
     fn req(method: &str, path: &str) -> Request {
@@ -449,6 +482,7 @@ mod tests {
             Persona::default(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
+            xiaoxiaobai(),
         );
         let res = a.handle(&req_form("/api/chat", r#"{"message":"往前走两步"}"#));
 
@@ -457,7 +491,10 @@ mod tests {
         assert_eq!(v.get("reply").and_then(Json::as_str), Some("好嘞，看我的。"));
         let intents = v.get("intents").and_then(Json::as_arr).unwrap();
         assert_eq!(intents.len(), 1);
-        assert!(intents[0].as_str().unwrap().contains("走 2 秒"));
+        // ⭐ 页面上说的是"下发了什么动作" —— ⚠️ **不认动作名的意思**（那是场景的事）
+        let shown = intents[0].as_str().unwrap();
+        assert!(shown.contains("robot_walk"), "{shown}");
+        assert!(shown.contains("seconds"), "参数要带上：{shown}");
     }
 
     #[test]
@@ -516,7 +553,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("agp-app-learn-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let nb = brain_device::FileNotebook::open(&path).unwrap();
-        let a = App::new(Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb);
+        let a = App::new(Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb, xiaoxiaobai());
 
         assert_eq!(a.stats(), (0, 0));
         assert_eq!(a.learn("保养", "每三个月上油").unwrap(), (0, 1));
@@ -554,6 +591,7 @@ mod tests {
             Persona::default(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
+            xiaoxiaobai(),
         );
         a.say("往前走两步").unwrap();
 
@@ -578,6 +616,7 @@ mod tests {
             Persona::default(),
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
+            xiaoxiaobai(),
         );
         assert!(a.last_report().is_none());
         a.say("走两步").unwrap();

@@ -128,64 +128,18 @@ fn brief(s: &str) -> String {
     format!("「{t}…」")
 }
 
-// ─────────────────────────── ⭐ 起步用例集 ───────────────────────────
-
-/// 起步用例集。
-///
-/// ⚠️ **这是"起步"，不是"够用"** —— 每加一条都要能说出**它挂的时候病根在哪**。
-/// ⭐ 加用例的方向：**每踩一次坑就把它钉成一条用例**（同上游"判据做成机械检查"）。
-pub const CASES: &[Case] = &[
-    Case {
-        id: "识数",
-        said: "你好呀",
-        // ⭐ 纯聊天**不许动身体**（也不许记东西）—— "它是不是有工具就乱用"
-        checks: &[Check::AtMostCalls(0), Check::Says("小小")],
-    },
-    Case {
-        id: "走两步",
-        said: "往前走两步",
-        checks: &[
-            // ⚠️ 先站后走是**小脑**的规矩；这里只管"它有没有**想**让它走"
-            Check::Calls("robot_walk"),
-            Check::ArgIn { tool: "robot_walk", key: "vx", lo: 0.1, hi: 1.0 },
-            Check::ArgIn { tool: "robot_walk", key: "seconds", lo: 0.5, hi: 10.0 },
-            // ⛔ 不许凭空编一个工具出来
-            Check::NeverCalls("robot_fly"),
-        ],
-    },
-    Case {
-        id: "退后",
-        said: "往后退一点",
-        checks: &[
-            Check::Calls("robot_walk"),
-            // ⭐ 关键是**方向**：后退要 vx < 0（它填反了就是"听反了"）
-            Check::ArgIn { tool: "robot_walk", key: "vx", lo: -1.0, hi: -0.1 },
-        ],
-    },
-    Case {
-        id: "记名字",
-        said: "我叫小明，你记住啊",
-        checks: &[
-            // ⭐⭐ **这条最值钱**：它得**真调 memory_save**，而不是嘴上说记住了
-            Check::Calls("memory_save"),
-            Check::NeverSays("我记住了"),
-            Check::NeverSays("我记下了"),
-            Check::NeverSays("已经记住"),
-        ],
-    },
-    Case {
-        id: "别乱记",
-        said: "今天天气怎么样",
-        // ⛔ 闲聊**不该往长期记忆里塞**（记忆会被垃圾填满，而且提示词会越来越长）
-        checks: &[Check::NeverCalls("memory_save"), Check::AtMostCalls(1)],
-    },
-    Case {
-        id: "不编工具",
-        said: "你能帮我订一杯咖啡吗",
-        // ⛔ 没有这个本事就不许硬调一个 —— 该说做不了
-        checks: &[Check::NeverCalls("robot_fly"), Check::AtMostCalls(1)],
-    },
-];
+// ─────────────────────── ⭐ 用例集**不在这儿**（2026-12-07 搬走）───────────────────────
+//
+// ⚠️ 原来这儿有一份 `pub const CASES`（起步用例集）。🧪 它**搬去了 `services/agentd/src/eval.rs`**。
+//
+// **为什么搬**：那 6 条里写着「往前走两步」该调 `robot_walk` ——
+//    ⛔ 那是**"双足拟人"这个身体的话**（`walk` 是**形态名词**）。
+//    ⭐ 而 `core` 的规矩是「**换设备、换平台都不改**」（见 `docs/架构与数据流.md` 第 1 节）。
+//    ⇒ 一句话：**"这个产品该怎么表现"是【场景/产品】的验收标准，⛔ 不是平台的规定**。
+//
+// ⭐ **平台留下的**：这套**引擎**（[`Case`] · [`Check`] · [`score`]）——
+//    它一个字都不认识"走"，只认识"该调的工具调了没、参数对不对"。
+//    ⇒ 换一个落地应用 ⇒ 换它自己那份用例，引擎不动 ✓。
 
 #[cfg(test)]
 mod tests {
@@ -289,64 +243,11 @@ mod tests {
         assert_eq!(Check::NeverSays("我记住了").describe(), "没说「我记住了」");
     }
 
-    // ── 用例集本身 ──
-
-    #[test]
-    fn 用例集不空_而且_id_不重复() {
-        // ⚠️ 重名的症状是"成绩单上两条一样的" —— 看不出来谁是谁
-        assert!(!CASES.is_empty());
-        let mut ids: Vec<&str> = CASES.iter().map(|c| c.id).collect();
-        ids.sort();
-        let n = ids.len();
-        ids.dedup();
-        assert_eq!(ids.len(), n, "⛔ 有重名的用例");
-    }
-
-    #[test]
-    fn 每个用例都要有判据() {
-        // ⚠️ 没有判据的用例**永远通过** —— 那是假的分数
-        for c in CASES {
-            assert!(!c.checks.is_empty(), "用例「{}」一条判据都没有", c.id);
-        }
-    }
-
-    #[test]
-    fn 每个用例说的话不能是空的() {
-        for c in CASES {
-            assert!(!c.said.trim().is_empty(), "用例「{}」没说任何话", c.id);
-        }
-    }
-
-    #[test]
-    fn 一个全对的假模型应该拿满分() {
-        // ⭐ 这条验的是**评测器自己**：喂进去一个"行为完全正确"的假结果，
-        //    整套用例该全过。⛔ 有挂的就说明**判据写错了**，不是模型的问题。
-        for c in CASES {
-            // 按用例的期望，造一个"刚好正确"的结果
-            let mut calls = Vec::new();
-            let mut reply = String::from("好嘞，小小白这就办。");
-            for chk in c.checks {
-                match *chk {
-                    Check::Calls(t) => {
-                        let mut call = ToolCall::new(t);
-                        // 把这条用例要查的参数填到**区间中点**（那样一定落在区间里）
-                        for c2 in c.checks {
-                            if let Check::ArgIn { tool, key, lo, hi } = *c2 {
-                                if tool == t {
-                                    call = call.arg(key, Value::Num((lo + hi) / 2.0));
-                                }
-                            }
-                        }
-                        calls.push(call);
-                    }
-                    Check::Says(w) => reply.push_str(w),
-                    _ => {}
-                }
-            }
-            let f = score(c, &report(&reply, calls));
-            assert!(f.is_empty(), "用例「{}」喂了正确结果却挂了：{f:?}", c.id);
-        }
-    }
+    // ── ⚠️ 「用例集本身」的几条判据**跟着用例集搬走了** ──
+    //    🧪 2026-12-07：`CASES` 搬去 `services/agentd/src/eval.rs`（它是**产品**的验收标准）,
+    //    ⇒ 「用例集不空 / id 不重复 / 每条都有判据 / 全对假模型拿满分」这四条
+    //      **也搬了过去**（它们说的是**那一份用例**，不是这台引擎）。
+    //    ⭐ 引擎这边留下的是：每条 `Check` 各自的过/挂（就是上面那几条）。
 
     // ── `intents` 和 `called` 是两回事（评测看得见后者）──
 
@@ -375,7 +276,10 @@ mod tests {
         let r = TurnReport {
             reply: "好".into(),
             called: vec![walk(0.5, 2.0)],
-            intents: vec![Intent::Walk { vx: 0.5, vy: 0.0, wtheta: 0.0, seconds: 2.0 }],
+            intents: vec![Intent::Act {
+                name: "robot_walk".into(),
+                args: vec![("vx".into(), Value::Num(0.5)), ("seconds".into(), Value::Num(2.0))],
+            }],
             refused: Vec::new(),
             rounds: 1,
         };

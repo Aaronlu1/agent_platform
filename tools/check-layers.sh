@@ -6,13 +6,16 @@
 #   换大模型供应商时 core 一个字都不该改，放哪跑（板上/宿主机）也只该是个部署决定。
 #   ⭐ 那条边界**不靠自觉**：同 radxa_platform 那条「判据一律做成机械检查」。
 #
-# ── 三条规矩 ────────────────────────────────────────────────────
+# ── 四条规矩 ────────────────────────────────────────────────────
 #   A · core/ 里**一个"外部世界的事实"都不许有**（http / 密钥头 / JSON 库 / 供应商）
 #   B · services/ 里不许出现**具体供应商名 / 板名** —— 要读就从配置读
 #   C · **依赖方向**：core ⊥ 一切 · device → core · services → core
+#   D · ⭐ core/ 里不许出现【**形态名词**】—— ⛔ 那是"这个身体长什么样"，属于**场景**
 #
 # ⚠️ **注释和测试放行**（在注释里解释"为什么这样"是好事，不是越层）。
 #    实现上靠"跳过行首是 // 的行" —— ⚠️ 所以**别把真代码写进块注释那种形状里**。
+#    ⭐ D 条**另外再跳过 `#[cfg(test)]` 之后的部分**（判据里造假数据是好事，
+#      ⛔ 只要别把真身体的词汇写进 core 的**实现**里）。
 #
 # 用法：  sh tools/check-layers.sh
 #         sh tools/check-layers.sh -v      # 把命中的行也打出来
@@ -35,6 +38,21 @@ scan() {
     pattern="$1"
     dir="$2"
     grep -rnE "$pattern" "$dir" 2>/dev/null | grep -vE ':[0-9]+: *//' || true
+}
+
+# ⭐ 扫 core/ 的**生产代码**（D 条用）：⛔ 注释放行 · ⛔ `#[cfg(test)]` 之后全放行
+#
+# ⚠️ 为什么测试放行：判据里造几个"像那么回事"的假工具名**是好事**
+#    （⛔ 不许把真身体的词汇抄进 core 的**实现**里，但那不包括测试里造的假数据）。
+scan_code() {
+    pattern="$1"
+    for f in core/src/*.rs; do
+        awk -v pat="$pattern" '
+            /#\[cfg\(test\)\]/ { exit }      # 测试代码到此为止，后面不看
+            /^[ \t]*\/\//      { next }      # 注释（含 /// 与 //!）放行
+            $0 ~ pat { printf "%s:%d: %s\n", FILENAME, FNR, $0 }
+        ' "$f"
+    done
 }
 
 echo "== 分层体检 =="
@@ -102,10 +120,38 @@ else
     echo "  ✅ 没有反向依赖"
 fi
 
+# ── D · ⭐ core/ 里不许出现【形态名词】 ─────────────────────────────
+#
+# ⚠️ 抓的是"**这个身体长什么样**"那类词：`hand` / `arm` / `leg` / `knee` / `ankle` /
+#    `walk` / `head` / `stand` / `foot` / `finger` / `gesture` / `skate` …（还有中文的 手/腿/双足）。
+#
+# ⭐ 为什么这条重要（起因：用户 2026-12-06 —— *"后续的硬件会有差异，
+#    比如小小白是有手的，我的落地应用不一定有手"*）：
+#    那些词**全是"双足 + 双臂"那个形态的词汇** ⇒ 写进 `core` 就等于
+#    **"场景假设混进了平台层"**（按 `radxa_platform/cmemory/09-软件架构` 那把尺子）。
+#    ⇒ 换一个落地应用（轮式 / 没有手 / 只有屏幕）就得**回来改 core**，⛔ 那正是要避免的。
+#
+# ⭐ 判决标准一句话：**"有手没手"是【场景】的差异，⛔ 不是【平台】的规定。**
+#    ⇒ 那些词该出现在**场景那一份目录**里（现在是 `device::fake::xiaoxiaobai()`），⛔ 不是这儿。
+echo
+echo "── D · core/ 里不许有形态名词（那是场景的事）──"
+# ⚠️ 词边界要**自己写**：`stand` 不该命中 `understand`、`head` 不该命中 `header`
+shape_pat='(^|[^a-zA-Z])(hand|hands|arm|arms|leg|legs|knee|ankle|walk|walking|head|stand|standing|foot|feet|finger|gesture|gestures|skate|gymnastics|wheel|wheels|wave|bow|cheer|stretch)([^a-zA-Z]|$)'
+hits=$(scan_code "$shape_pat")
+if [ -n "$hits" ]; then
+    fail "core/ 的实现代码里出现了形态名词（那属于【场景】，该写在场景那份目录里）："
+    printf '%s\n' "$hits" | sed 's/^/      /'
+    echo "      ⚠️ 判据见 docs/架构与数据流.md 第 1 节；场景那份样例在 device/src/fake.rs"
+else
+    echo "  ✅ 干净（core 不认识「有手没手」—— 它只知道「下发的动作名」这回事）"
+fi
+
+[ "$VERBOSE" = "1" ] && printf '     （扫的是 core/src 下、【注释和 #[cfg(test)] 之后】以外的行）\n'
+
 # ── 结论 ──────────────────────────────────────────────────────────
 echo
 if [ "$bad" -eq 0 ]; then
-    echo "  结论：✅ 三条都过"
+    echo "  结论：✅ 四条都过"
     exit 0
 fi
 echo "  结论：⛔ $bad 处不合格"

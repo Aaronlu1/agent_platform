@@ -62,13 +62,18 @@ impl<L: Llm, B: Body> Brain<L, B, NoNotebook> {
     ///    于是每个调用点都得手写 `Brain::<_, _, NoNotebook>::new`。不难看死。
     ///    ⇒ 挂在具体类型上，`Brain::new(…)` 就能推出来；
     ///      要记事再 `.with_notebook(nb)`（它会**换掉类型**）。
-    pub fn new(llm: L, body: B, system: impl Into<String>) -> Self {
+    ///
+    /// ⚠️⚠️ **`tools` 必须显式给** —— 🧪 以前这里写的是 `tools::TOOLS.to_vec()`
+    ///    （一张**写死在 core 里的工具表**，里面是"双足 + 双臂"那个身体的词汇）。
+    ///    ⇒ ⭐ 现在**平台没有一个默认的身体**：不给你工具，它就一个动作也不会做。
+    ///    原因见 [`crate::tools`] 的模块注释（"场景假设混进了平台层"）。
+    pub fn new(llm: L, body: B, system: impl Into<String>, tools: Vec<ToolSpec>) -> Self {
         Self {
             llm,
             body,
             notebook: NoNotebook,
             msgs: vec![Msg::system(system)],
-            tools: tools::TOOLS.to_vec(),
+            tools,
             max_rounds: MAX_ROUNDS,
         }
     }
@@ -89,15 +94,6 @@ impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
             tools: self.tools,
             max_rounds: self.max_rounds,
         }
-    }
-
-    /// ⭐ 换一份工具表（用 [`tools::enabled`] 裁过的）。
-    ///
-    /// ⚠️ **必须和提示词用的是同一份** —— 提示词写着"你可以走路"、
-    ///    工具表里却没有 = 模型会开始编。判据在 `step3.rs` 里钉着。
-    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
-        self.tools = tools;
-        self
     }
 
     pub fn with_max_rounds(mut self, n: usize) -> Self {
@@ -209,7 +205,7 @@ impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
                 //    评测要据此说"它试了但被挡了"，而不是"它没试"）
                 report.called.push(call.clone());
 
-                let back = match tools::action_of(call) {
+                let back = match tools::action_of(&self.tools, call) {
                     // ① 安全门拒了
                     Err(why) => {
                         report.refused.push(format!("{}：{why}", call.name));
@@ -223,7 +219,7 @@ impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
                     }
 
                     // ③ 动身体
-                    Ok(Action::Move(intent)) => match self.body.command(&intent) {
+                    Ok(Action::Act(intent)) => match self.body.command(&intent) {
                         Ok(()) => {
                             report.intents.push(intent);
                             "已下发".to_string()
@@ -280,7 +276,7 @@ impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::port::{ToolCall, Value};
+    use crate::port::{Param, ParamKind, ToolCall, ToolKind, ToolSpec, Value};
 
     /// 一个最小的假大脑，专门用来测**调度循环本身**（device/ 里那个是给端到端用的）。
     #[derive(Default)]
@@ -320,18 +316,40 @@ mod tests {
         }
     }
 
+    // ── ⚠️ **判据用的**工具表 —— ⛔ 它不在 `core` 的非测试代码里 ──
+    //    （那正是这一刀的目的：core 自己**一个默认身体都没有**）
+    const T_WALK: ToolSpec = ToolSpec {
+        name: "robot_walk",
+        desc: "走一段",
+        params: &[
+            Param { name: "vx", desc: "多快", kind: ParamKind::Num { min: -1.0, max: 1.0 }, required: false },
+            Param { name: "seconds", desc: "多久", kind: ParamKind::Num { min: 0.5, max: 10.0 }, required: true },
+        ],
+        kind: ToolKind::Body,
+        estop: false,
+    };
+    const T_STOP: ToolSpec =
+        ToolSpec { name: "robot_stop", desc: "停", params: &[], kind: ToolKind::Body, estop: false };
+    const T_TOOLS: &[ToolSpec] = &[T_WALK, T_STOP];
+
+    /// ⭐ **交给 `Brain` 的那一份** —— ⛔ 不给默认的（不给就一个动作都不会做）。
+    fn tools() -> Vec<ToolSpec> {
+        T_TOOLS.to_vec()
+    }
+
     #[test]
     fn 工具表是交出去的() {
         let llm = StubLlm { out: vec![LlmOutcome::default()], seen_tools: 0 };
-        let mut b = Brain::new(llm, StubBody::default(), "你是小小白。");
+        let mut b = Brain::new(llm, StubBody::default(), "你是小小白。", tools());
         b.turn("你好").unwrap();
-        assert!(b.tools().len() >= 5);
+        // ⭐ 交出去的**就是给进来的那一份** —— core 自己不会添任何工具
+        assert_eq!(b.tools().iter().map(|t| t.name).collect::<Vec<_>>(), vec!["robot_walk", "robot_stop"]);
     }
 
     #[test]
     fn 模型不要工具就直接结束() {
         let llm = StubLlm { out: vec![LlmOutcome { text: "你好呀".into(), calls: vec![] }], seen_tools: 0 };
-        let mut b = Brain::new(llm, StubBody::default(), "s");
+        let mut b = Brain::new(llm, StubBody::default(), "s", tools());
         let r = b.turn("你好").unwrap();
         assert_eq!(r.reply, "你好呀");
         assert_eq!(r.rounds, 1);
@@ -341,7 +359,7 @@ mod tests {
     #[test]
     fn 小脑拒绝也要变回话给模型_而不是整轮崩掉() {
         let llm = StubLlm { out: vec![call("robot_walk")], seen_tools: 0 };
-        let mut b = Brain::new(llm, StubBody { got: vec![], refuse: true }, "s");
+        let mut b = Brain::new(llm, StubBody { got: vec![], refuse: true }, "s", tools());
         let r = b.turn("往前走两步").unwrap(); // ⭐ 不是 Err
         assert!(r.intents.is_empty());
         assert_eq!(r.refused, vec!["robot_walk：电量太低".to_string()]);
@@ -350,7 +368,7 @@ mod tests {
     #[test]
     fn 刷新提示词不动对话() {
         let llm = StubLlm { out: vec![LlmOutcome { text: "好".into(), calls: vec![] }], seen_tools: 0 };
-        let mut b = Brain::new(llm, StubBody::default(), "旧提示词");
+        let mut b = Brain::new(llm, StubBody::default(), "旧提示词", tools());
         b.turn("你好").unwrap();
         let before = b.messages().len();
 
@@ -369,7 +387,7 @@ mod tests {
     fn 模型一直要工具会被上限拦住() {
         // 每轮都要同一个工具，永远不要停
         let llm = StubLlm { out: vec![call("robot_stop"); 8], seen_tools: 0 };
-        let mut b = Brain::new(llm, StubBody::default(), "s");
+        let mut b = Brain::new(llm, StubBody::default(), "s", tools());
         let r = b.turn("转圈").unwrap();
         assert_eq!(r.rounds, MAX_ROUNDS);
         assert!(r.refused.iter().any(|s| s.contains("还在要工具")));

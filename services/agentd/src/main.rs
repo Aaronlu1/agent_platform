@@ -135,6 +135,9 @@ fn run() -> i32 {
     // ── 组装：真模型 还是 假大脑 ──
     let persona = Persona::default();
     let body = FakeBody::new();
+    // ⭐⭐ **这个身体的目录** —— ⚠️ **换落地应用就换这一行**（⛔ core 一个字不动）。
+    //    这里是「小小白」那份（双足 + 双臂 + 滑板鞋）—— ⚠️ 它是**一个样例**，不是平台规定。
+    let catalog = brain_device::fake::xiaoxiaobai();
 
     // ⭐ 笔记本（长期记忆 + 知识库）—— `chat` / `serve` 都接上，⛔ 只有 demo 不接。
     // ⚠️ `--no-notes` 是**排障用的**（怀疑记忆这块在捣乱时把它摘掉）。
@@ -143,14 +146,14 @@ fn run() -> i32 {
         println!("⚠️ --no-notes：这次不接笔记本，记东西会明确回「没配」\n");
         return if live {
             match LlmHttp::from_env(CurlTransport::default()) {
-                Ok(llm) => run_app(Arc::new(App::without_notebook(persona, llm, body)), mode),
+                Ok(llm) => run_app(Arc::new(App::without_notebook(persona, llm, body, catalog)), mode),
                 Err(why) => {
                     eprintln!("⛔ 起不了真模型：{why}");
                     2
                 }
             }
         } else {
-            run_app(Arc::new(App::without_notebook(persona, FakeLlm::echo(), body)), mode)
+            run_app(Arc::new(App::without_notebook(persona, FakeLlm::echo(), body, catalog)), mode)
         };
     }
 
@@ -171,7 +174,7 @@ fn run() -> i32 {
         match LlmHttp::from_env(CurlTransport::default()) {
             Ok(llm) => {
                 println!("⭐ 用真模型：{} @ {}", llm.config().model, llm.config().base_url);
-                let app = App::new(persona, llm, body, notebook);
+                let app = App::new(persona, llm, body, notebook, catalog);
                 // ⭐ **嗓子** —— 和模型是**同一把 key**（TTS 也是那个账号的能力）。
                 // ⚠️ 它起不来**不该让整个服务起不来**（大脑照样能聊），
                 //    但 ⛔ 也不许悄悄算了 —— 明确说一声，页面上就没有播放器。
@@ -209,7 +212,7 @@ fn run() -> i32 {
         }
     } else {
         println!("（假大脑模式 —— 加 --live 才用真模型和嗓子）\n");
-        run_app(Arc::new(App::new(persona, FakeLlm::echo(), body, notebook)), mode)
+        run_app(Arc::new(App::new(persona, FakeLlm::echo(), body, notebook, catalog)), mode)
     }
 }
 
