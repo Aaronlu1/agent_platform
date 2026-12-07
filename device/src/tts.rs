@@ -20,7 +20,8 @@ use std::sync::Mutex;
 use brain_core::port::Voice;
 
 use crate::json::{self, Json};
-use crate::llm_http::{redact, Transport};
+// ⚠️ native_base 搬到 transport 了（它是端点形状的换算，⛔ 不是嗓子的事）
+use crate::transport::{native_base, redact, Transport};
 
 /// 一段文本最多合成多长（⛔ 别把一整篇文档丢进去）。
 const MAX_CHARS: usize = 500;
@@ -101,13 +102,6 @@ impl<T: Transport> TtsHttp<T> {
     }
 }
 
-/// 兼容端点 → **原生**端点。
-///
-/// ⚠️ 两套 URL 只差一段路径：`…/compatible-mode/v1` ↔ `…/api/v1`。
-///    看着像小事，🧪 但走错那一段就是 **404**（`/audio/speech` 那次栽的就是这个形状）。
-pub fn native_base(compatible: &str) -> String {
-    compatible.trim_end_matches('/').replace("/compatible-mode/v1", "/api/v1")
-}
 
 impl<T: Transport> Voice for TtsHttp<T> {
     fn say(&self, text: &str) -> Result<Vec<u8>, String> {

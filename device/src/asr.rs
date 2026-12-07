@@ -25,7 +25,7 @@ use brain_core::port::{Ear, Heard};
 
 use crate::b64;
 use crate::json::{self, Json};
-use crate::llm_http::{redact, Transport};
+use crate::transport::{redact, Transport};
 
 /// 一段音频最长多少字节（⛔ 别把一整段录音全塞进 JSON）。
 const MAX_AUDIO: usize = 8 * 1024 * 1024;
@@ -64,7 +64,7 @@ impl<T: Transport> AsrHttp<T> {
         let compat = std::env::var("LLM_BASE_URL")
             .unwrap_or_else(|_| "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string());
         let model = std::env::var("ASR_MODEL").unwrap_or_else(|_| "qwen3-asr-flash".to_string());
-        Ok(Self::new(transport, key, crate::tts::native_base(&compat), model))
+        Ok(Self::new(transport, key, crate::transport::native_base(&compat), model))
     }
 
     pub fn model(&self) -> &str {

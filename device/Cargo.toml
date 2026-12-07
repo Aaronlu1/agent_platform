@@ -8,3 +8,48 @@ description = "实现 core 的接口：真 LLM 客户端 · 假大脑/假躯体�
 #    core 定义了它需要什么接口，device 去实现 —— 这是依赖倒置。
 [dependencies]
 brain-core = { path = "../core" }
+
+# ⭐⭐ feature = **场景挑组件的开关**（用户 2026-12-06 定的：开 feature，不是拆 crate）。
+#
+# ⚠️ 为什么是 feature 而不是拆 crate：
+#   - ⭐ **一份代码** ⇒ 移植时是"同一套软件框架"，便于在真机上对比
+#   - ⭐ 编译期裁剪 ⇒ **没用到的代码根本不进二进制**（资源消耗可控）
+#   - ⛔ 拆 crate 会把"统一移植"拆散成好几个包，对比时版本对不上
+#
+# ⚠️⚠️ **`cargo test` 默认只测【默认 feature】** ⇒ 别的组合会烂。
+#     ⇒ 所以有 `tools/check-features.sh`（进 `make check`），逐个组合编一遍。
+#
+# 分组：**地基**（别的 feature 自己开，⛔ 一般不用手选）+ **能力**（场景挑的就是这几个）
+[features]
+# 全量 —— ⭐ 验证平台要的就是全量（那样才比得全）
+default = ["llm", "notes", "tts", "asr"]
+
+# ── 地基 ──
+transport = []   # HTTP 传输（借 curl）—— 三个能力都用它，⛔ 不是"对话"的一部分
+json = []        # 手写 JSON
+b64 = []         # 手写 base64
+wav = []         # 最小 WAV 读写（"浏览器发裸 PCM"那条路靠它）
+
+# ── 能力（⭐ 场景挑的）──
+llm = ["transport", "json"]               # 对话（OpenAI 兼容 · 流式）
+notes = ["json"]                          # ⭐ **记忆 + 知识库** —— ⛔ 不需要网络
+tts = ["transport", "json", "b64"]        # 嗓子（文本 → wav）
+asr = ["transport", "json", "b64", "wav"] # 耳朵（wav → 文本）
+# ⚠️ `asr` 要 `wav` 是因为它**先在本地确认"这是个能听的 wav"**（见 asr.rs）。
+#
+# ⛔ `fake`（假大脑 / 假躯体）**故意不做 feature**：
+#    它小、无依赖，而且**每个场景的判据都要它**（"不接真 key 也能跑"）。
+#
+# ⭐ 一个值得注意的组合：`--no-default-features --features notes`
+#    ⇒ **有记忆、没有网络** —— 板上离线可用的那一档。
+
+# ⚠️ examples 要 `required-features` —— 不然 `--no-default-features` 时
+#    它们会因为找不到 `LlmHttp` 之类而编不过（而那不是"组合有问题"）。
+[[example]]
+name = "live_chat"
+required-features = ["llm"]
+
+[[example]]
+name = "measure"
+# ⚠️ 它要**全套**：量图片要 llm、量 TTS 要 tts、量 ASR 要 asr
+required-features = ["llm", "tts", "asr"]

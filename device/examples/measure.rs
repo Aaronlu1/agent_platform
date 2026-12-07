@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use brain_core::port::{Llm, Msg, Voice};
 use brain_device::b64;
-use brain_device::llm_http::Transport;
+use brain_device::transport::Transport;
 use brain_device::{CurlTransport, LlmHttp};
 
 /// 响应体最多留这么多（够看清是什么，⛔ 不把一坨音频打进终端）。
@@ -308,7 +308,7 @@ impl Probe {
             s.push_str("   ⭐ 响应里像是**音频**（出现了 audio/data/base64）\n");
         }
         // ⛔ 打印前先抹签名 —— 预签名 URL **本身就是凭据**（见 `llm_http::redact`）
-        let body = brain_device::llm_http::redact(self.body.trim());
+        let body = brain_device::transport::redact(self.body.trim());
         let body = body.trim();
         if !body.is_empty() {
             s.push_str(&format!("   原样回来的前 {SNIPPET_MAX} 字节（⚠️ 预签名 URL 已抹）：\n"));
@@ -781,7 +781,7 @@ fn measure_asr(ctx: &Ctx) -> Verdict {
     let tts = brain_device::TtsHttp::new(
         CurlTransport::default(),
         ctx.key.clone(),
-        brain_device::tts::native_base(&ctx.base),
+        brain_device::transport::native_base(&ctx.base),
         "qwen3-tts-flash",
         "Cherry",
     );
@@ -927,7 +927,7 @@ struct Timed<T> {
     clock: std::rc::Rc<Clock>,
 }
 
-impl<T: brain_device::llm_http::Transport> brain_device::llm_http::Transport for Timed<T> {
+impl<T: brain_device::transport::Transport> brain_device::transport::Transport for Timed<T> {
     fn post_lines(
         &self,
         url: &str,

@@ -34,7 +34,7 @@ bad=0
 check() {
     name="$1"
     shift
-    cargo build -p agentd "$@" >"$OUT" 2>&1
+    cargo build "$@" >"$OUT" 2>&1
     rc=$?
     warns=$(grep -c '^warning' "$OUT" 2>/dev/null || true)
     warns=${warns:-0}
@@ -54,8 +54,18 @@ check() {
 }
 
 echo "== feature 组合体检 =="
-check "默认（带网页）"
-check "只大脑（拿掉网页）" --no-default-features
+echo "  ── services/agentd：界面是不是可摘的 ──"
+check "默认（带网页）" -p agentd
+check "只大脑（拿掉网页）" -p agentd --no-default-features
+
+echo
+echo "  ── device：场景挑组件（⭐ 一档一档单独开）──"
+check "全量（默认）" -p brain-device
+check "只有对话 llm" -p brain-device --no-default-features --features llm
+check "只有记忆 notes" -p brain-device --no-default-features --features notes
+check "只有嗓子 tts" -p brain-device --no-default-features --features tts
+check "只有耳朵 asr" -p brain-device --no-default-features --features asr
+check "什么都不开" -p brain-device --no-default-features
 
 echo
 if [ "$bad" -eq 0 ]; then

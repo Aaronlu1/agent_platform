@@ -16,17 +16,41 @@
 //! ⛔ 这一层会出现 core 里**不许**出现的东西：JSON · HTTP · TLS · API Key · 串口 · **文件**。
 //!    它们全是"外部世界的事实"，属于实现。
 
-pub mod asr;
+// ⭐⭐ **feature = 场景挑组件的开关**（见 `Cargo.toml` 的 `[features]`）。
+//    ⚠️ 每个 module 都跟着它的 feature —— 于是"只要某一档"时，
+//       别的**根本不进二进制**（资源消耗可控）。
+
+// ── 地基（别的 feature 自己开）──
+#[cfg(feature = "transport")]
+pub mod transport;
+#[cfg(feature = "b64")]
 pub mod b64;
-pub mod fake;
+#[cfg(feature = "json")]
 pub mod json;
-pub mod llm_http;
-pub mod notes;
-pub mod tts;
+#[cfg(feature = "wav")]
 pub mod wav;
 
+// ── 能力 ──
+#[cfg(feature = "llm")]
+pub mod llm_http;
+#[cfg(feature = "notes")]
+pub mod notes;
+#[cfg(feature = "tts")]
+pub mod tts;
+#[cfg(feature = "asr")]
+pub mod asr;
+
+// ⛔ 脱机测的地基 —— **故意不做 feature**（小 · 无依赖 · 每个场景的判据都要它）
+pub mod fake;
+
+#[cfg(feature = "asr")]
 pub use asr::AsrHttp;
 pub use fake::{FakeBody, FakeLlm};
-pub use llm_http::{Config, CurlTransport, LlmHttp};
+#[cfg(feature = "llm")]
+pub use llm_http::{Config, LlmHttp};
+#[cfg(feature = "notes")]
 pub use notes::FileNotebook;
+#[cfg(feature = "transport")]
+pub use transport::{CurlTransport, Transport};
+#[cfg(feature = "tts")]
 pub use tts::TtsHttp;
