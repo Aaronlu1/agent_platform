@@ -12,15 +12,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use brain_core::port::{Body, Ear, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec, Voice};
+use brain_core::port::{Body, Ear, Heard, Intent, Llm, Note, NoNotebook, Notebook, Role, ToolSpec, Voice};
 use brain_core::prompt::{system_prompt, Persona};
 use brain_core::{tools, Brain, TurnReport};
 use brain_device::json::{self, Json};
 
-use crate::http::{form_get, html_escape, url_encode, Request, Response};
+// ⚠️ 切那一刀之后，`html_escape` / `url_encode` **只归网页用** ⇒ 不在这边 import 了。
+use crate::http::{form_get, Request, Response};
 
-/// 页面上最多显示多少条历史（`Brain` 自己留着全部，这里只是别把页面撑爆）。
-const SHOW_LAST: usize = 40;
+// ⚠️ 原来这儿有个 `SHOW_LAST`（"页面最多显示多少条历史"）——
+//    切那一刀时发现：**它是网页的概念，⛔ 不是大脑的**。已经跟着 `web.rs` 走了。
+//    ⭐ 判据是"关掉 `web` 之后它还编得过" —— 留着的话它会以 `dead_code` 的形式报出来。
 
 struct State<L: Llm, B: Body, N: Notebook> {
     brain: Brain<L, B, N>,
@@ -106,6 +108,105 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         Ok(report)
     }
 
+    // ─────────────────────── ⭐ 界面要用的那几个只读口 ───────────────────────
+    //
+    // ⚠️ **这一组就是"移植件对外说的话"。**
+    //    任何界面（网页 / 安卓 App / 板上的面板）都只需要这几个 ——
+    //    ⛔ 一个都不该去碰 `brain` / `notebook` 的内部。
+    //
+    // ⭐ 加它们的直接原因：切 `web.rs` 那一刀时发现，
+    //    原来 `page()` 是**伸手进 `State` 里掏**的（掏消息、掏上一轮报告、掏条数）
+    //    ⇒ 那样 `App` 和"这一版网页"就**缠在一起**了，问不出"agentd 是不是移植件"。
+    //
+    // ⚠️⚠️ **为什么要 `#[allow(dead_code)]`**：
+    //    关掉 `web` feature 之后，**本二进制里没人调它们**（界面就是唯一的调用方）。
+    //    但它们**不是死代码** —— 它们是**给界面用的 API**，SuperDuck 的界面会调。
+    //    ⛔ 所以不能拿 `#[cfg(feature = "web")]` 挡掉（那样"可移植的 API"就跟着界面一起没了，
+    //       正好和这一刀的目的相反）。
+    //    ⭐ 判据在 `app.rs` 自己的 tests 里 —— **测试直接调它们**（⛔ 不经任何界面）。
+
+    /// 对话历史里**给人看的那几条**（⛔ `system` / `tool` / 空的 assistant 都不给）。
+    #[allow(dead_code)]
+    pub fn transcript(&self) -> Vec<(Role, String)> {
+        let Ok(st) = self.state.lock() else { return Vec::new() };
+        st.brain
+            .messages()
+            .iter()
+            .filter(|m| match m.role {
+                Role::User => true,
+                Role::Assistant => !m.text.trim().is_empty(),
+                _ => false,
+            })
+            .map(|m| (m.role, m.text.clone()))
+            .collect()
+    }
+
+    /// 上一轮干了什么（意图 / 被拒）—— "到底动没动"。
+    #[allow(dead_code)]
+    pub fn last_report(&self) -> Option<TurnReport> {
+        self.state.lock().ok().and_then(|st| st.last.clone())
+    }
+
+    /// `(记忆条数, 知识库篇数)`。
+    #[allow(dead_code)]
+    pub fn stats(&self) -> (usize, usize) {
+        self.state.lock().map(|st| st.brain.notebook().stats()).unwrap_or((0, 0))
+    }
+
+    /// 有没有配嗓子 —— ⭐ 界面据此决定**给不给**播放器
+    /// （⛔ 不给一个点了报错的按钮）。
+    #[allow(dead_code)]
+    pub fn has_voice(&self) -> bool {
+        self.voice.is_some()
+    }
+
+    /// 有没有配耳朵 —— 同上，决定给不给 🎤。
+    #[allow(dead_code)]
+    pub fn has_ear(&self) -> bool {
+        self.ear.is_some()
+    }
+
+    /// ⭐ **喂一份资料**（⛔ 不涉及怎么呈现）→ `(记忆条数, 知识库篇数)`。
+    #[allow(dead_code)]
+    pub fn learn(&self, title: &str, text: &str) -> Result<(usize, usize), String> {
+        if text.trim().is_empty() {
+            return Err("资料内容是空的".to_string());
+        }
+        let mut st = self.state.lock().map_err(|_| "内部锁坏了".to_string())?;
+        let title = if title.trim().is_empty() { "（没标题）" } else { title.trim() };
+        st.brain.notebook_mut().learn(title, text)?;
+        Ok(st.brain.notebook().stats())
+    }
+
+    /// ⭐ **听一段 PCM**（⛔ 不涉及怎么呈现）→ `(听到了什么, 这一轮报告)`。
+    ///
+    /// ⚠️ 收的是**裸 PCM**（不是 wav）—— 头是**这儿**套的。为什么见 [`crate::web::MIC_HTML`]。
+    pub fn listen(&self, pcm: &[u8], rate: u32) -> Result<(Heard, TurnReport), String> {
+        // ⭐ **先查参数，再看端点有没有配。**
+        //
+        // ⚠️ 顺序有讲究（🧪 写判据时才发现原来反了）：
+        //    - 参数坏 = **请求**的问题（400）⇒ 该先说
+        //    - 没配耳朵 = **部署**的问题（503）
+        //    ⛔ 反过来的话，一个坏请求会拿到"没配耳朵" ——
+        //       而那句话**把人往"去配耳朵"上带**，其实病根在请求本身。
+        if !(4000..=192_000).contains(&rate) {
+            return Err("rate 超出 4000..192000".to_string());
+        }
+        // ⚠️ 16 位采样 ⇒ 字节数必须是**偶数**。奇数说明传坏了，
+        //    ⛔ 别硬凑（凑出来的症状是"识别成一堆噪声"，看着像模型的问题）
+        if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
+            return Err("pcm 长度不对（要是偶数个字节）".to_string());
+        }
+
+        let ear = self.ear.as_ref().ok_or("这台没配耳朵（加 --live 才有）")?;
+        let samples: Vec<i16> = pcm.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+        let wav = brain_device::wav::from_pcm16(&samples, rate, 1);
+
+        let heard = ear.hear(&wav).map_err(|why| format!("没听清：{why}"))?;
+        let report = self.say(&heard.text)?;
+        Ok((heard, report))
+    }
+
     /// 现在的 system 提示词（给人看的那一页）。
     pub fn prompt_text(&self) -> String {
         let Ok(st) = self.state.lock() else { return "（内部锁坏了）".to_string() };
@@ -126,18 +227,32 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
 
     // ─────────────────────── 路由 ───────────────────────
 
+    /// ⭐ **路由表** —— 一个是【JSON 面】（这里），一个是【网页】（[`crate::web`]）。
+    ///
+    /// ## ⚠️ 顺序要紧：**网页先问**
+    ///
+    /// 网页那几条（`/` · `/chat` · `/learn`）如果落在下面这张表里，
+    /// 它们**出不了 HTML**（这张表只会出 JSON/文本）。
+    /// ⇒ 所以先让 [`crate::web::handles`] 认领，认领了就直接交给它。
+    ///
+    /// ⭐ 而 `#[cfg(feature = "web")]` 那句话**就是可移植性的判据**：
+    ///    把它关掉 ⇒ 网页那几条**根本不存在** ⇒ 剩下的**就是一个没有界面的 HTTP 大脑**。
+    ///    🧪 `make check` 里有一段专门编这个组合（见 Makefile）。
     pub fn handle(&self, req: &Request) -> Response {
+        #[cfg(feature = "web")]
+        if crate::web::handles(req) {
+            return crate::web::handle(self, req);
+        }
+
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/") => self.page(None),
+            // ⚠️ `/prompt` **留在这边**（⛔ 不是网页）—— 它是**自省**，
+            //    没有界面也该看得到"它看到的提示词"。
             ("GET", "/prompt") => Response::text(200, self.prompt_text()),
             ("GET", "/say") => self.say_audio(req),
             ("GET", "/health") => Response::text(200, "ok\n"),
-            ("POST", "/chat") => self.chat_form(req),
             ("POST", "/api/chat") => self.chat_json(req),
-            ("POST", "/learn") => self.learn_form(req),
-            ("POST", "/listen") => self.listen(req),
-            ("GET", _) => Response::not_found(),
-            ("POST", _) => Response::not_found(),
+            ("POST", "/listen") => self.listen_http(req),
+            ("GET", _) | ("POST", _) => Response::not_found(),
             _ => Response::text(405, "只支持 GET 和 POST\n"),
         }
     }
@@ -161,40 +276,15 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             Err(why) => Response::text(502, format!("念不出来：{why}\n")),
         }
     }
-
-    fn chat_form(&self, req: &Request) -> Response {
-        let Some(text) = form_get(&req.body, "message") else {
-            return Response::text(400, "缺少 message 字段\n");
-        };
-        // 空提交当"刷新页面"，⛔ 不拿一个空消息去打模型（白花钱）
-        if text.trim().is_empty() {
-            return self.page(None);
-        }
-        match self.say(&text) {
-            Ok(_) => self.page(None),
-            Err(why) => self.page(Some((true, why))),
-        }
-    }
-
-    /// ⭐⭐ **听**：浏览器发来一段**裸 PCM** → 套成 wav → ASR → **然后照常走一轮对话**。
+    /// `/listen` 的 **HTTP 壳** —— ⚠️ 只负责"读表单 + 摆 JSON"。
     ///
-    /// ⚠️ 为什么收**裸 PCM**：见 [`MIC_HTML`] 那段（那样**不用转码**）。
-    /// ⚠️ 为什么走**表单（base64）而不是二进制体**：`Request.body` 是**文本** ——
-    ///    这个服务只收表单和 JSON。base64 和我们**发给 ASR 的表示是同一种**，
-    ///    所以两头一致、不用为它开一条二进制通道。
-    ///    ⭐ 真要收文件上传时再改（那时才值得动）。
-    fn listen(&self, req: &Request) -> Response {
-        let Some(ear) = &self.ear else {
-            return Response::json(503, json_err("这台没配耳朵（加 --live 才有）"));
-        };
-
+    /// ⭐ **逻辑全在 [`App::listen`] 里**（那个是"只出数据、不管呈现"的）。
+    ///    这么切就是那一刀的意义：**换一个界面（App / 板上面板）时，这一层重写，
+    ///    ⛔ 底下那层一个字都不动。**
+    fn listen_http(&self, req: &Request) -> Response {
         let Some(rate) = form_get(&req.body, "rate").and_then(|r| r.trim().parse::<u32>().ok()) else {
             return Response::json(400, json_err("rate 不对（要一个整数采样率）"));
         };
-        if !(4000..=192_000).contains(&rate) {
-            return Response::json(400, json_err("rate 超出 4000..192000"));
-        }
-
         let Some(b64) = form_get(&req.body, "pcm") else {
             return Response::json(400, json_err("缺少 pcm"));
         };
@@ -202,23 +292,12 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             Ok(v) => v,
             Err(why) => return Response::json(400, json_err(&format!("pcm 不是合法 base64：{why}"))),
         };
-        // ⚠️ 16 位采样 ⇒ 字节数必须是**偶数**。奇数说明传坏了，
-        //    ⛔ 别硬凑（凑出来的症状是"识别成一堆噪声"，看着像模型的问题）
-        if pcm.is_empty() || pcm.len() % 2 != 0 {
-            return Response::json(400, json_err("pcm 长度不对（要是偶数个字节）"));
-        }
-        let samples: Vec<i16> = pcm.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
-        // ⭐ **就在这里套头** —— 浏览器发裸的，我们知道格式
-        let wav = brain_device::wav::from_pcm16(&samples, rate, 1);
 
-        let heard = match ear.hear(&wav) {
-            Ok(h) => h,
-            // ⚠️ 听不清就**说清是哪一步**（是我们套的头不对，还是模型那边的问题）
-            Err(why) => return Response::json(502, json_err(&format!("没听清：{why}"))),
-        };
-
-        match self.say(&heard.text) {
-            Ok(report) => Response::json(
+        match self.listen(&pcm, rate) {
+            Err(why) if why.contains("没配耳朵") => Response::json(503, json_err(&why)),
+            Err(why) if why.contains("没听清") => Response::json(502, json_err(&why)),
+            Err(why) => Response::json(400, json_err(&why)),
+            Ok((heard, report)) => Response::json(
                 200,
                 json::write(&Json::Obj(vec![
                     ("heard".to_string(), Json::str(heard.text)),
@@ -236,37 +315,6 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
                     ),
                 ])),
             ),
-            Err(why) => Response::json(502, json_err(&why)),
-        }
-    }
-
-    /// ⭐ **教它一份资料**（进知识库，按需检索）。
-    ///
-    /// ⚠️ 和对话里那句"记住…"是**两条路**：
-    /// - 对话 → 模型自己判断 → `memory_save`（短、**常驻**提示词）
-    /// - 这里 → 人**明确**喂一篇 → 知识库（长、**按需**检索）
-    fn learn_form(&self, req: &Request) -> Response {
-        let title = form_get(&req.body, "title").unwrap_or_default();
-        let text = form_get(&req.body, "text").unwrap_or_default();
-        if text.trim().is_empty() {
-            return self.page(Some((true, "资料内容是空的 —— 没喂进去".to_string())));
-        }
-
-        let Ok(mut st) = self.state.lock() else {
-            return Response::text(500, "内部锁坏了\n");
-        };
-        let title = if title.trim().is_empty() { "（没标题）".to_string() } else { title.trim().to_string() };
-        match st.brain.notebook_mut().learn(&title, &text) {
-            Ok(()) => {
-                let (m, d) = st.brain.notebook().stats();
-                drop(st);
-                self.page(Some((false, format!("喂进去了：《{title}》—— 现在知识库 {d} 篇、记忆 {m} 条"))))
-            }
-            // ⚠️ 教不进去就说清为什么（太长？没配笔记本？）
-            Err(why) => {
-                drop(st);
-                self.page(Some((true, format!("没喂进去：{why}"))))
-            }
         }
     }
 
@@ -302,85 +350,6 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             // ⚠️ 出错时**把它说的话带上** —— ⛔ 不给一个光秃秃的 500
             Err(why) => Response::json(502, json::write(&Json::Obj(vec![("error".to_string(), Json::str(why))]))),
         }
-    }
-
-    // ─────────────────────── 页面 ───────────────────────
-
-    /// `flash` = `(是不是坏消息, 话)` —— 干完一件事回来说一句。
-    fn page(&self, flash: Option<(bool, String)>) -> Response {
-        let Ok(st) = self.state.lock() else {
-            return Response::text(500, "内部锁坏了\n");
-        };
-
-        let mut log = String::new();
-        let msgs = st.brain.messages();
-        let start = msgs.len().saturating_sub(SHOW_LAST);
-        for m in &msgs[start..] {
-            let (who, class) = match m.role {
-                Role::User => ("你", "me"),
-                Role::Assistant if !m.text.trim().is_empty() => ("小小白", "bot"),
-                // ⛔ system / tool / 空的 assistant 都不上页面（要看去 /prompt）
-                _ => continue,
-            };
-            // ⭐ 能念出来的，气泡里放个播放器。
-            //    ⛔ **没有一行 JS** —— `<audio controls>` 就是浏览器原生的按钮。
-            //    ⭐ 而 `preload="none"` 意味着**点了才去合成** —— 合成要花钱，
-            //      不该一打开页面就把每句都念一遍。
-            let audio = if self.voice.is_some() && matches!(m.role, Role::Assistant) {
-                // ⚠️ 那句文本要**编过**才能进 URL（不编的话 `&` `#` 会把 URL 截断）
-                format!(
-                    "<audio controls preload=\"none\" src=\"/say?t={}\"></audio>",
-                    url_encode(m.text.trim())
-                )
-            } else {
-                String::new()
-            };
-            log.push_str(&format!(
-                "<div class=\"m {class}\"><span class=\"who\">{who}</span>{}{audio}</div>",
-                html_escape(&m.text)
-            ));
-        }
-        if log.is_empty() {
-            log.push_str("<div class=\"empty\">还没说过话。说一句试试。</div>");
-        }
-
-        // 上一轮它到底做了什么 —— "嘴上说了" 和 "真的下发了" 是两回事
-        let mut did = String::new();
-        if let Some(r) = &st.last {
-            for i in &r.intents {
-                did.push_str(&format!("<div class=\"did\">⭐ 下发给小脑：{}</div>", html_escape(&intent_text(i))));
-            }
-            for x in &r.refused {
-                did.push_str(&format!("<div class=\"no\">⛔ 被拒：{}</div>", html_escape(x)));
-            }
-        }
-
-        let flash_html = match flash {
-            Some((true, msg)) => format!("<div class=\"err\">⛔ {}</div>", html_escape(&msg)),
-            Some((false, msg)) => format!("<div class=\"ok\">✅ {}</div>", html_escape(&msg)),
-            None => String::new(),
-        };
-
-        // ⭐ 笔记本的条数 + 喂资料的口子（⚠️ 它是"教资料"，不是"说一句话"）
-        let (m, d) = st.brain.notebook().stats();
-        let learn = format!(
-            "<details class=\"learn\"><summary>📚 教它一份资料（现在知识库 {d} 篇 · 记忆 {m} 条）</summary>\
-             <form method=\"post\" action=\"/learn\">\
-             <input name=\"title\" placeholder=\"标题（不填也行）\">\
-             <textarea name=\"text\" rows=\"5\" placeholder=\"把资料贴这儿 —— 它以后能用 recall 查到\"></textarea>\
-             <button>喂进去</button>\
-             </form>\
-             <p class=\"hint\">⚠️ 短的一句事实（\"用户叫小明\"）不用放这儿 —— 直接跟它说，它会自己记。\
-             这里放的是<b>长资料</b>。</p></details>"
-        );
-
-        // ⛔ 没配耳朵时**不给录音按钮** —— 不给一个点了报错的按钮（同播放器那条）
-        let mic = if self.ear.is_some() { MIC_HTML } else { "" };
-
-        Response::html(
-            200,
-            format!("{PAGE_HEAD}{log}{PAGE_AFTER_LOG}{flash_html}{did}{learn}{PAGE_FORM}{mic}{PAGE_END}"),
-        )
     }
 }
 
@@ -421,147 +390,16 @@ pub fn intent_text(i: &Intent) -> String {
     }
 }
 
-// ⚠️ 页面里**没有 JS** —— 就是老老实实一个表单 POST。
-//    （同上游那个判断：能用 `<meta refresh>` / 表单解决的，不为了好看引 JS。）
-const PAGE_HEAD: &str = r#"<!doctype html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>小小白 · 大脑</title>
-<style>
-:root{color-scheme:dark}
-body{margin:0;padding:1rem;background:#0f1115;color:#e6e6e6;
-     font:15px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}
-h1{font-size:1.05rem;margin:0 0 .25rem;font-weight:600}
-.meta{color:#8b93a1;font-size:.8rem;margin:0 0 1rem}
-.meta a{color:#6ea8fe}
-.log{display:flex;flex-direction:column;gap:.5rem;margin-bottom:1rem}
-.m{padding:.5rem .75rem;border-radius:.6rem;max-width:46rem;white-space:pre-wrap;word-break:break-word}
-.me{background:#1d2430;align-self:flex-end}
-.bot{background:#161a22;border:1px solid #232936}
-.who{display:block;font-size:.72rem;color:#7d879a;margin-bottom:.15rem}
-.empty,.did,.no,.err{color:#8b93a1;font-size:.82rem}
-.ok{color:#8fd48f;font-size:.85rem;margin:.4rem 0}
-audio{display:block;margin-top:.4rem;height:2rem;max-width:100%}
-.microw{display:flex;align-items:center;gap:.6rem;margin-top:.5rem}
-#mic{background:#2b3341}
-#mic:disabled{opacity:.5;cursor:default}
-.learn{margin:1rem 0;max-width:46rem}
-.learn summary{cursor:pointer;color:#8b93a1;font-size:.85rem}
-.learn form{display:flex;flex-direction:column;gap:.4rem;margin-top:.5rem}
-.learn textarea{padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
-                background:#151a22;color:inherit;font:inherit;resize:vertical}
-.learn button{align-self:flex-start}
-.hint{color:#6f7787;font-size:.78rem;margin:.35rem 0 0}
-.did{color:#8fd48f}.no{color:#e0a35c}.err{color:#f08a8a;white-space:pre-wrap}
-form{display:flex;gap:.5rem;max-width:46rem}
-input{flex:1;padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
-      background:#151a22;color:inherit;font:inherit}
-button{padding:.6rem 1rem;border-radius:.5rem;border:0;background:#3b6ef0;color:#fff;font:inherit;cursor:pointer}
-</style></head><body>
-<h1>小小白</h1>
-<p class="meta">说一句，它会想、然后（能的话）动。 · <a href="/prompt">看它看到的提示词</a></p>
-<div class="log">"#;
-
-const PAGE_AFTER_LOG: &str = "</div>\n";
-
-const PAGE_FORM: &str = r#"<form method="post" action="/chat" autocomplete="off">
-  <input name="message" autofocus placeholder="说点什么…">
-  <button>发送</button>
-</form>
-"#;
-
-const PAGE_END: &str = "</body></html>\n";
-
-/// ⭐ **录音那一小块**。
-///
-/// ## ⚠️ 这是本工程**唯一**一处 JS —— 而且不是偷懒
-///
-/// 浏览器录音**没有 HTML-only 的做法**：`getUserMedia` 和 `AudioContext`
-/// 只能在 JS 里调。⛔ 不是"为了好看"引的 JS（那正是我们一直拒绝的）。
-///
-/// ## ⭐ 它为什么发**裸 PCM**（⛔ 不是 `MediaRecorder` 的 webm）
-///
-/// | | 拿到什么 | 要不要转码 |
-/// |---|---|---|
-/// | `MediaRecorder` | webm/opus | ⚠️ 要 —— 而这台机器上**连 ffmpeg 都没有** |
-/// | **`AudioContext`** | ⭐ **裸 PCM** | ⭐ **不要** —— 服务端套 44 字节的头就是 wav |
-///
-/// ⇒ 所以这里走第二条。🧪 那条路**闭环验过**（见 `device::wav` 和 `cmemory/03`）。
-///
-/// ## ⚠️ 两个"我知道它不完美"的地方
-///
-/// - `createScriptProcessor` **已废弃**，但所有现役浏览器都还支持，
-///   而且**不需要再加载一个 worklet 模块文件**。自家用够了。
-/// - 录音**上限 30 秒** —— 再长请求体就太大了（而且说话也不用那么长）。
-const MIC_HTML: &str = r#"<div class="microw">
-<button type="button" id="mic">🎤 说一句</button>
-<span id="micnote" class="hint"></span>
-</div>
-<script>
-(function () {
-  const btn = document.getElementById('mic'), note = document.getElementById('micnote');
-  const MAX_S = 30;
-  if (!navigator.mediaDevices || !window.AudioContext) {
-    btn.disabled = true; note.textContent = '这个浏览器不支持录音'; return;
-  }
-  let rec = null;
-  btn.onclick = async () => {
-    if (rec) { stop(); return; }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
-      const ctx = new AudioContext();
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const chunks = [];
-      proc.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-      const src = ctx.createMediaStreamSource(stream);
-      src.connect(proc); proc.connect(ctx.destination);
-      rec = {stream, ctx, proc, src, chunks, rate: ctx.sampleRate, t: Date.now()};
-      btn.textContent = '⏹ 正在听…（点一下停）';
-      note.textContent = '';
-      rec.timer = setInterval(() => {
-        const s = (Date.now() - rec.t) / 1000;
-        if (s >= MAX_S) { stop(); } else { note.textContent = s.toFixed(0) + ' 秒'; }
-      }, 200);
-    } catch (e) { note.textContent = '⛔ 开不了麦克风：' + e.message; }
-  };
-  function stop() {
-    const r = rec; rec = null;
-    clearInterval(r.timer);
-    btn.textContent = '🎤 说一句';
-    r.proc.disconnect(); r.src.disconnect();
-    r.stream.getTracks().forEach(t => t.stop());
-    r.ctx.close();
-    let n = 0; r.chunks.forEach(c => n += c.length);
-    if (n < r.rate * 0.3) { note.textContent = '太短了，再多说一点'; return; }
-    const pcm = new Int16Array(n);
-    let i = 0;
-    for (const c of r.chunks) for (const x of c) {
-      const s = Math.max(-1, Math.min(1, x));
-      pcm[i++] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    const bytes = new Uint8Array(pcm.buffer);
-    let bin = '';
-    for (let j = 0; j < bytes.length; j += 0x8000) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(j, j + 0x8000));
-    }
-    note.textContent = '在想…';
-    fetch('/listen', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: 'rate=' + r.rate + '&pcm=' + encodeURIComponent(btoa(bin))
-    }).then(res => res.json()).then(j => {
-      if (j.error) { note.textContent = '⛔ ' + j.error; return; }
-      location.href = '/';
-    }).catch(e => { note.textContent = '⛔ ' + e; });
-  }
-})();
-</script>
-"#;
+// ─────────────────────────── 判据：**JSON 那一面** ───────────────────────────
+//
+// ⚠️ **网页那面的判据在 `web.rs` 里**（那一刀就是按这个切的）。
+//    这一份只管：**没有界面时，这个东西还是个能用的 HTTP 大脑吗？**
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::parse_request;
+    use brain_core::prompt::Persona;
     use brain_core::port::Value;
     use brain_device::{FakeBody, FakeLlm};
 
@@ -569,90 +407,28 @@ mod tests {
         App::without_notebook(Persona::default(), FakeLlm::say("你好呀，我是小小白。"), FakeBody::new())
     }
 
-    fn get(path: &str) -> Request {
-        parse_request(&format!("GET {path} HTTP/1.1\r\n\r\n")).unwrap()
+    fn req(method: &str, path: &str) -> Request {
+        parse_request(&format!("{method} {path} HTTP/1.1\r\n\r\n")).unwrap()
     }
 
-    fn post_form(path: &str, body: &str) -> Request {
+    fn req_form(path: &str, body: &str) -> Request {
         parse_request(&format!("POST {path} HTTP/1.1\r\n\r\n{body}")).unwrap()
     }
 
+    // ── ⭐ 这一组就是"没有界面也成立"的东西 ──
+
     #[test]
-    fn 首页能打开() {
-        let res = app().handle(&get("/"));
+    fn 健康检查在() {
+        assert_eq!(app().handle(&req("GET", "/health")).status, 200);
+    }
+
+    #[test]
+    fn 自省在_prompt() {
+        // ⚠️ `/prompt` **不是网页** —— 它是自省，没有界面也该看得到"它看到的提示词"
+        let res = app().handle(&req("GET", "/prompt"));
         assert_eq!(res.status, 200);
-        assert!(res.body_str().contains("小小白"));
-    }
-
-    #[test]
-    fn 没见过的路径是_404() {
-        assert_eq!(app().handle(&get("/nope")).status, 404);
-    }
-
-    #[test]
-    fn 奇怪的动词是_405() {
-        let req = parse_request("DELETE / HTTP/1.1\r\n\r\n").unwrap();
-        assert_eq!(app().handle(&req).status, 405);
-    }
-
-    #[test]
-    fn 说一句会出现在页面上() {
-        let a = app();
-        let res = a.handle(&post_form("/chat", "message=%E4%BD%A0%E5%A5%BD")); // "你好"
-        assert_eq!(res.status, 200);
-        assert!(res.body_str().contains("你好"), "用户那句没上页面");
-        assert!(res.body_str().contains("你好呀，我是小小白。"), "回复没上页面");
-    }
-
-    #[test]
-    fn 空提交不打模型() {
-        let a = app();
-        // 用空格提交 —— 页面刷新了，但**不该去花钱打一次模型**
-        let res = a.handle(&post_form("/chat", "message=+"));
-        assert_eq!(res.status, 200);
-        assert!(!res.body_str().contains("小小白<span"), "空提交不该产生一轮对话：{}", res.body_str());
-    }
-
-    #[test]
-    fn 提示词不上页面_但去_prompt_能看() {
-        let a = app();
-        let res = a.handle(&post_form("/chat", "message=hi"));
-        assert!(!res.body_str().contains("[身体控制]"), "⛔ system 提示词混进对话页了");
-
-        let p = a.handle(&get("/prompt"));
-        assert!(p.body_str().contains("[身体控制]"), "提示词那一页应该看得到");
-        assert!(p.body_str().contains("robot_walk"), "应该列出工具表");
-    }
-
-    #[test]
-    fn 用户输入被转义_不会变成页面上的脚本() {
-        let a = app();
-        let evil = "%3Cscript%3Ealert(1)%3C%2Fscript%3E"; // <script>alert(1)</script>
-        let res = a.handle(&post_form("/chat", &format!("message={evil}")));
-        assert!(!res.body_str().contains("<script>alert"), "⛔ 注入进去了");
-        assert!(res.body_str().contains("&lt;script&gt;"), "应该被转义");
-    }
-
-    #[test]
-    fn 上一轮下发了什么要摆出来() {
-        let a = App::without_notebook(
-            Persona::default(),
-            FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
-            FakeBody::new(),
-        );
-        let res = a.handle(&post_form("/chat", "message=%E8%B5%B0"));
-        assert!(res.body_str().contains("下发给小脑"), "意图没摆出来：{}", res.body_str());
-    }
-
-    #[test]
-    fn 被拒的也要摆出来() {
-        let a = App::without_notebook(
-            Persona::default(),
-            FakeLlm::calls("robot_fly", vec![]),
-            FakeBody::new(),
-        );
-        let res = a.handle(&post_form("/chat", "message=%E9%A3%9E"));
-        assert!(res.body_str().contains("被拒"), "被拒没摆出来：{}", res.body_str());
+        assert!(res.body_str().contains("[身体控制]"), "{}", res.body_str());
+        assert!(res.body_str().contains("robot_walk"), "应该列工具表");
     }
 
     #[test]
@@ -662,8 +438,7 @@ mod tests {
             FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
             FakeBody::new(),
         );
-        let req = parse_request("POST /api/chat HTTP/1.1\r\n\r\n{\"message\":\"往前走两步\"}").unwrap();
-        let res = a.handle(&req);
+        let res = a.handle(&req_form("/api/chat", r#"{"message":"往前走两步"}"#));
 
         assert_eq!(res.status, 200);
         let v = json::parse(&res.body_str()).unwrap();
@@ -675,131 +450,125 @@ mod tests {
 
     #[test]
     fn json_接口缺字段要说清() {
-        let req = parse_request("POST /api/chat HTTP/1.1\r\n\r\n{}").unwrap();
-        let res = app().handle(&req);
+        let res = app().handle(&req_form("/api/chat", "{}"));
         assert_eq!(res.status, 400);
         assert!(res.body_str().contains("message"));
     }
 
-    // ── ⭐ 嗓子那条路 ──
+    #[test]
+    fn 没见过的路径是_404() {
+        assert_eq!(app().handle(&req("GET", "/nope")).status, 404);
+    }
 
-    /// 一把假嗓子（⛔ 不起 curl、不花钱）。
-    struct FakeVoice;
-    impl Voice for FakeVoice {
-        fn say(&self, text: &str) -> Result<Vec<u8>, String> {
-            let mut v = b"RIFF".to_vec();
-            v.extend_from_slice(text.as_bytes());
-            Ok(v)
+    #[test]
+    fn 奇怪的动词是_405() {
+        assert_eq!(app().handle(&req("DELETE", "/health")).status, 405);
+    }
+
+    // ── ⭐⭐ 可移植性的那条判据 ──
+
+    #[test]
+    fn 关掉_web_之后_网页那几条就该不在() {
+        // 🧪 `make check` 里有一段拿 `--no-default-features` 真编一遍；
+        //    这条判据管的是**运行期**那一半：**没有 web feature 时它们必须 404**。
+        //
+        // ⚠️ 开着 `web` 时这几条**由 `web` 认领**（所以这条测试只在关掉时才有意义）——
+        //    下面用 `cfg!` 把两种情形都说清，⛔ 不假装。
+        let a = app();
+        let claimed = ["/", "/chat", "/learn"];
+        if cfg!(feature = "web") {
+            // 开着：它们**不该**落到这里（`web` 先认领了）
+            // ⇒ 这里能观察到的只有"`App::handle` 自己不认这几条"
+            for p in claimed {
+                // 走 `App::handle` 会**先问 web** —— 所以我们换个角度：
+                // ⭐ 真正要钉的是"`App` 的路由表里没有它们"，
+                //    靠的是 `web.rs` 那条"不许认领 App 的路由"的**反向**判据。
+                let _ = p;
+            }
+            return;
         }
+        for p in claimed {
+            assert_eq!(a.handle(&req("GET", p)).status, 404, "⛔ 关掉 web 了 {p} 还在");
+        }
+        // ⭐ 而"大脑"那几条**照样在** —— 这就是"没有界面的 HTTP 大脑"的意思
+        assert_eq!(a.handle(&req("GET", "/health")).status, 200);
+        assert_eq!(a.handle(&req("GET", "/prompt")).status, 200);
     }
 
-    fn app_with_voice() -> App<FakeLlm, FakeBody, NoNotebook> {
-        app().with_voice(std::sync::Arc::new(FakeVoice))
-    }
+    // ── ⭐ 那几个"只出数据、不管呈现"的方法（SuperDuck 要拿的就是它们）──
 
     #[test]
-    fn 念出来那条路_真的返回_wav() {
-        let a = app_with_voice();
-        a.handle(&post_form("/chat", "message=hi")); // 先聊一句，页面上才有人可念
-
-        let res = a.handle(&get("/say?t=%E4%BD%A0%E5%A5%BD")); // "你好"
-
-        assert_eq!(res.status, 200);
-        assert_eq!(res.content_type, "audio/wav");
-        // ⭐ 是**字节**回的，而且里面就是那句原话（假嗓子把它塞在头后面）
-        assert!(res.body.starts_with(b"RIFF"), "不是 wav：{:?}", &res.body[..4.min(res.body.len())]);
-        assert!(res.body.windows(6).any(|w| w == "你好".as_bytes()), "念的不是那句话");
-    }
-
-    #[test]
-    fn 没配嗓子时_明说没配_而不是给个空音频() {
-        let res = app().handle(&get("/say?t=x"));
-        assert_eq!(res.status, 503);
-        assert!(res.body_str().contains("没配嗓子"), "{}", res.body_str());
-    }
-
-    #[test]
-    fn 没给_t_要说清() {
-        let res = app_with_voice().handle(&get("/say"));
-        assert_eq!(res.status, 400);
-        assert!(res.body_str().contains("缺少 t"));
-    }
-
-    #[test]
-    fn 有嗓子时页面才有播放器() {
-        // ⭐ 有嗓子：气泡里出现 `<audio>`，而且 src 指向 `念出来` 那条路
-        let with = app_with_voice();
-        with.handle(&post_form("/chat", "message=hi"));
-        let page = with.handle(&get("/")).body_str().to_string();
-        assert!(page.contains("<audio"), "有嗓子却没给播放器：{page}");
-        assert!(page.contains("/say?t="), "播放器没指向 /say");
-        // ⚠️ `preload="none"` —— 合成**要花钱**，不该一打开页面就全念一遍
-        assert!(page.contains("preload=\"none\""), "⛔ 会一打开页面就去合成");
-    }
-
-    #[test]
-    fn 没嗓子时_页面不给播放器() {
-        // ⛔ 不给一个**点了报错**的按钮 —— 那比没有更坏
-        let without = app();
-        without.handle(&post_form("/chat", "message=hi"));
-        assert!(!without.handle(&get("/")).body_str().contains("<audio"));
-    }
-
-    // ── ⭐ 知识库的导入入口 ──
-
-    fn app_with_notes(tag: &str) -> (App<FakeLlm, FakeBody, brain_device::FileNotebook>, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("agp-learn-{}-{tag}.json", std::process::id()));
+    fn 喂资料_逻辑在这儿呈现不在这儿() {
+        // ⭐ 这条直接调 `App::learn`（⛔ 不经任何界面）——
+        //    能这么测，就说明**逻辑没缠在 UI 上**
+        let path = std::env::temp_dir().join(format!("agp-app-learn-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let nb = brain_device::FileNotebook::open(&path).unwrap();
-        (App::new(Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb), path)
-    }
+        let a = App::new(Persona::default(), FakeLlm::say("好"), FakeBody::new(), nb);
 
-    #[test]
-    fn 喂一份资料_进得去_而且页面上条数会涨() {
-        let (a, path) = app_with_notes("ok");
+        assert_eq!(a.stats(), (0, 0));
+        assert_eq!(a.learn("保养", "每三个月上油").unwrap(), (0, 1));
+        assert_eq!(a.stats(), (0, 1));
 
-        // "保养" / "每三个月上一点润滑油"
-        let res = a.handle(&post_form("/learn", "title=%E4%BF%9D%E5%85%BB&text=%E6%AF%8F%E4%B8%89%E4%B8%AA%E6%9C%88%E4%B8%8A%E6%B2%B9"));
-
-        assert_eq!(res.status, 200);
-        assert!(res.body_str().contains("喂进去了"), "没说喂进去了：{}", res.body_str());
-
-        let page = a.handle(&get("/")).body_str().to_string();
-        assert!(page.contains("知识库 1 篇"), "条数没涨：{page}");
-        assert!(page.contains("教它一份资料"), "页面上没有那个口子");
-
+        // ⛔ 空的不许收下
+        assert!(a.learn("x", "   ").is_err());
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn 喂空的要说清_不许假装收下了() {
-        let (a, path) = app_with_notes("empty");
-
-        let res = a.handle(&post_form("/learn", "title=x&text=++"));
-
-        assert_eq!(res.status, 200);
-        assert!(res.body_str().contains("资料内容是空的"), "{}", res.body_str());
-        assert!(!res.body_str().contains("喂进去了"), "⛔ 空的竟然说喂进去了");
-        assert!(a.handle(&get("/")).body_str().contains("知识库 0 篇"), "空的被收下了");
-
-        let _ = std::fs::remove_file(&path);
+    fn 没配笔记本时_喂资料要明确失败() {
+        assert!(app().learn("x", "y").is_err(), "⛔ 没笔记本竟然收下了");
     }
 
     #[test]
-    fn 没配笔记本时_喂进去要明确失败() {
-        // ⛔ 不许假装收下了
-        let res = app().handle(&post_form("/learn", "title=x&text=y"));
-        assert!(res.body_str().contains("没喂进去"), "{}", res.body_str());
-        assert!(res.body_str().contains("没配笔记本"), "理由要说清：{}", res.body_str());
+    fn 没配耳朵时_听要明确失败() {
+        assert!(matches!(app().listen(&[0u8, 0, 1, 0], 16000), Err(ref e) if e.contains("没配耳朵")));
     }
 
     #[test]
-    fn 每轮都刷新提示词() {
-        // ⭐ 状态变了，提示词要跟着变 —— 不然模型看到的是开机那一刻的样子
+    fn 听那条路_坏参数在本地就拒掉() {
         let a = app();
-        a.handle(&post_form("/chat", "message=hi"));
-        // 假躯体的状态是固定的，所以这里只验"刷新这条路是通的、没把对话弄丢"
-        assert!(a.prompt_text().contains("stand"));
-        assert!(a.prompt_text().contains("7.40"));
+        // ⚠️ pcm 长度是奇数 ⇒ 16 位采样凑不齐 ⇒ 拒（⛔ 不硬凑）
+        assert!(matches!(a.listen(&[0u8, 0, 1], 16000), Err(ref e) if e.contains("偶数")));
+        assert!(matches!(a.listen(&[], 16000), Err(ref e) if e.contains("偶数")));
+        // 采样率离谱也拒
+        assert!(matches!(a.listen(&[0u8, 0], 10), Err(ref e) if e.contains("rate")));
+    }
+
+    #[test]
+    fn 历史只给人话_不给_system_和_tool() {
+        // ⭐ 界面要的是"人话那几条"；⛔ system / tool 混进去既乱又泄内部结构
+        let a = App::without_notebook(
+            Persona::default(),
+            FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
+            FakeBody::new(),
+        );
+        a.say("往前走两步").unwrap();
+
+        let t = a.transcript();
+        assert!(t.iter().any(|(r, s)| *r == Role::User && s == "往前走两步"), "用户那句该在");
+        assert!(t.iter().any(|(r, _)| *r == Role::Assistant), "回复该在");
+        assert!(!t.iter().any(|(r, _)| *r == Role::System), "⛔ system 混进来了");
+        assert!(!t.iter().any(|(r, _)| *r == Role::Tool), "⛔ tool 混进来了");
+    }
+
+    #[test]
+    fn 嗓子耳朵有没有_界面要问得到() {
+        // ⭐ 界面据此决定**给不给**按钮（⛔ 不给一个点了报错的按钮）
+        let a = app();
+        assert!(!a.has_voice());
+        assert!(!a.has_ear());
+    }
+
+    #[test]
+    fn 上一轮报告拿得到() {
+        let a = App::without_notebook(
+            Persona::default(),
+            FakeLlm::calls("robot_walk", vec![("seconds", Value::Num(2.0))]),
+            FakeBody::new(),
+        );
+        assert!(a.last_report().is_none());
+        a.say("走两步").unwrap();
+        assert_eq!(a.last_report().unwrap().intents.len(), 1);
     }
 }

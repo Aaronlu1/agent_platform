@@ -41,7 +41,7 @@ help:
 
 # ⭐ 开工自检 —— 一条命令把"这套东西还是好的"证明一遍。
 #    ⚠️ 判据是**退出码**，不是"看着没问题"（同 radxa_platform 那条）。
-check: build test layers
+check: build test layers features
 	@echo ""
 	@echo "✅ check 全过"
 
@@ -83,6 +83,11 @@ measure:
 
 layers:
 	@sh tools/check-layers.sh
+
+# ⭐ feature 组合体检 —— ⚠️ `cargo test` 只测**默认** feature，
+#    所以"别的组合编不编得过"得单独查（判据做成机械检查）。
+features:
+	@sh tools/check-features.sh
 
 fmt:
 	@cargo fmt --all

@@ -9,3 +9,23 @@ description = "大脑守护：把 core + device 组装成一个能跑的东西"
 [dependencies]
 brain-core = { path = "../../core" }
 brain-device = { path = "../../device" }
+
+[features]
+default = ["web"]
+
+# ⭐ **网页 UI**（`src/web.rs`）。
+#
+# ⛔ **关掉它，剩下的就是一个【没有界面的 HTTP 大脑】** ——
+#    而那句话正是"`agentd` 能不能被 SuperDuck 拿走"的**判据**：
+#
+#     ```sh
+#     cargo build -p agentd --no-default-features
+#     ```
+#
+#    - 编得过 ⇒ ⭐ 那"剩下的"（`src/app.rs` 的路由 + 组装）**就是移植件**
+#    - 编不过 ⇒ 说明**业务逻辑混进 UI 了**，得先解纠缠
+#
+# 🧪 这一条已经进了 `make check`（那段"每种组合都编一遍"）。
+# ⚠️ 关掉之后 `/` · `/chat` · `/learn` **不存在**（404），
+#    但 `/api/chat` · `/listen` · `/say` · `/prompt` · `/health` **照常**。
+web = []

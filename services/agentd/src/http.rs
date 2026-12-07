@@ -46,6 +46,13 @@ impl Response {
     fn text_like(status: u16, content_type: &'static str, body: impl Into<String>) -> Self {
         Self { status, content_type, body: body.into().into_bytes(), extra: Vec::new() }
     }
+    /// HTML 响应 —— ⚠️ **只有网页用**（这是本服务唯一的界面）。
+    ///
+    /// ⚠️ `#[allow(dead_code)]`：关掉 `web` feature 时本二进制里没人调它。
+    ///    它**不是死代码**，是"给界面用的" —— ⛔ 显式放行，
+    ///    而不是让它挂个警告在那儿，把以后**真正的**警告淹掉。
+    ///    ⭐ 同一条处理也在 `app.rs` 那组"界面 API"上。
+    #[allow(dead_code)]
     pub fn html(status: u16, body: impl Into<String>) -> Self {
         Self::text_like(status, "text/html; charset=utf-8", body)
     }
@@ -217,6 +224,11 @@ pub fn url_decode(s: &str) -> String {
 ///
 /// ⭐ 中文必须编：不编的话，那句话会带上 `&` `?` `#` 这类字符，
 ///    把 URL 从中间截断 —— 症状是"念出来的只有前半句"。
+// ⚠️ #[allow(dead_code)]：只有**网页**用它们（本服务唯一的界面）。
+//    关掉 web feature 时本二进制里没人调 —— 它们**不是死代码**，
+//    是「给界面用的」（同 app.rs 那组「界面 API」的处理）。
+//    ⛔ 显式放行，而不是让它挂个警告把以后**真正的**警告淹掉。
+#[allow(dead_code)]
 pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.as_bytes() {
@@ -238,6 +250,11 @@ pub fn url_encode(s: &str) -> String {
 /// ⚠️ 不转义的话，用户在输入框里写一段 `<script>` 就能在这页面上执行。
 ///    虽然这服务只在本机，但"只在本机"不是不转义的理由
 ///    （同上游那条：**配置/输入里的东西不许直接当代码用**）。
+// ⚠️ #[allow(dead_code)]：只有**网页**用它们（本服务唯一的界面）。
+//    关掉 web feature 时本二进制里没人调 —— 它们**不是死代码**，
+//    是「给界面用的」（同 app.rs 那组「界面 API」的处理）。
+//    ⛔ 显式放行，而不是让它挂个警告把以后**真正的**警告淹掉。
+#[allow(dead_code)]
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

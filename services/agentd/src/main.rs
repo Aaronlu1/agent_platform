@@ -20,6 +20,10 @@ mod app;
 mod demo;
 mod http;
 mod server;
+// ⭐ 网页 UI —— ⛔ **关掉它（`--no-default-features`）剩下的就是"没有界面的 HTTP 大脑"**，
+//    而那正是"agentd 能不能被 SuperDuck 拿走"的判据。见 `Cargo.toml` 的 `[features]`。
+#[cfg(feature = "web")]
+mod web;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
