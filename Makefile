@@ -29,6 +29,7 @@ help:
 	@echo "  make run       跑大脑（脱机演示，不联网）"
 	@echo "  make serve     ⭐ 起网页对话（127.0.0.1:8090，假大脑）"
 	@echo "  make chat      ⭐ 终端对话（假大脑）"
+	@echo "  make eval      ⭐⭐ 跑用例集出成绩单（⚠️ 要真模型；REPEAT=N 看稳定性）"
 	@echo "  make live      ⚠️ 拿真 key 打一次真模型（会花钱 / 用额度）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
@@ -67,6 +68,16 @@ serve:
 
 chat:
 	@cargo run -q -p agentd -- chat $(LIVEARG)
+
+# ⭐⭐ **跑用例集，出成绩单** —— 这就是"平台出决策"那件事。
+# ⚠️ 它要**真模型**（假大脑不会调工具，跑出来全挂，没意义）。
+#     ⭐ 评测器自己通不通，靠的是 `core::eval` 的判据（脱机、进 make check）。
+# ⚠️ 用 **REPEAT=N** 看**稳定性**（同一条跑 N 遍，行为一致吗）。
+REPEAT ?= 1
+eval:
+	@cargo run -q -p agentd -- eval $(LIVEARG) --repeat $(REPEAT)
+
+.PHONY: eval features
 
 # ⚠️ **不在 `make check` 里** —— 那条路必须不联网、不花钱。
 # ⛔ 密钥只从环境变量读（`LLM_KEY_ENV` 说读哪个，默认 DASHSCOPE_API_KEY）。

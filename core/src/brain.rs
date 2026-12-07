@@ -3,7 +3,7 @@
 //! ⭐ 这是"**想**"的那一半。它**不认识**大模型是谁、身体是什么 ——
 //!    全靠 [`crate::port::Llm`] 和 [`crate::port::Body`] 两个接口。
 
-use crate::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Notebook, NoNotebook, Role, ToolSpec};
+use crate::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Notebook, NoNotebook, Role, ToolCall, ToolSpec};
 use crate::tools::{self, Action};
 
 /// 一轮里最多让模型调几次工具。
@@ -21,6 +21,14 @@ pub const RECALL_K: usize = 4;
 pub struct TurnReport {
     /// 模型最后说的话。
     pub reply: String,
+    /// ⭐⭐ **模型这一轮调了哪些工具**（按顺序，**带参数**）。
+    ///
+    /// ⚠️ 它是"**它做了什么**"的直接记录 —— 而 [`TurnReport::intents`] 只是
+    ///    **其中一类**工具的结果（动身体那些）。
+    ///    ⇒ ⭐ **评测要看这一条**：`memory_save` / `recall` 不产生意图，
+    ///      光看 `intents` **看不见它们**（而那正是"嘴上说记住了 vs 真记了"的分水岭）。
+    ///    ⚠️ 带参数是因为判据要查"**vx 填的是不是正数**"这类 —— 光有名字查不了。
+    pub called: Vec<ToolCall>,
     /// ⭐ 真正**下发成功**的意图（按顺序）。
     pub intents: Vec<Intent>,
     /// 被拒掉的 —— ⚠️ **分两种，都记在这儿**：
@@ -122,6 +130,18 @@ impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
         &self.msgs
     }
 
+    /// ⭐⭐ **只清对话，别的不动** —— 评测要"一条用例一个干净的对话"。
+    ///
+    /// ⚠️ **不这么做的话评测会被污染**：第二条用例会看到第一条的上下文，
+    ///    于是同一个模型在"单独问"和"接着问"下给出**不同的行为** ——
+    ///    而你会把那个差别**算到模型头上**（其实是评测器自己造成的）。
+    ///
+    /// ⚠️ **笔记本不清**（`remember` 那些留着）—— 那是"它的长期状态"，
+    ///    真实使用里也不会每句话就忘光。
+    pub fn reset_conversation(&mut self, system: impl Into<String>) {
+        self.msgs = vec![Msg::system(system)];
+    }
+
     /// ⭐ 换掉 system 提示词 —— **机器人状态会变（模式/电量），提示词要跟着刷**。
     ///
     /// ⚠️ 只动 `msgs[0]`：**对话本身一个字都不碰**
@@ -185,6 +205,10 @@ impl<L: Llm, B: Body, N: Notebook> Brain<L, B, N> {
             self.msgs.push(Msg::assistant_calling(text, calls.clone()));
 
             for call in &calls {
+                // ⭐ 先记下"它调了什么" —— 不管成没成（⛔ 被拒的也算它做过，
+                //    评测要据此说"它试了但被挡了"，而不是"它没试"）
+                report.called.push(call.clone());
+
                 let back = match tools::action_of(call) {
                     // ① 安全门拒了
                     Err(why) => {

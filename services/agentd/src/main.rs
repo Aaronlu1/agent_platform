@@ -18,6 +18,7 @@
 
 mod app;
 mod demo;
+mod eval;
 mod http;
 mod server;
 // ⭐ 网页 UI —— ⛔ **关掉它（`--no-default-features`）剩下的就是"没有界面的 HTTP 大脑"**，
@@ -34,6 +35,11 @@ use brain_core::prompt::Persona;
 use brain_device::{CurlTransport, FakeBody, FakeLlm, FileNotebook, LlmHttp, TtsHttp};
 
 use crate::app::App;
+
+/// 评测用的临时笔记本路径（⭐ **每跑一次一个**，跑完不管）。
+fn eval_notes_path() -> PathBuf {
+    std::env::temp_dir().join(format!("xiaoxiaobai-eval-{}.json", std::process::id()))
+}
 
 /// 笔记本存哪儿。
 ///
@@ -54,6 +60,8 @@ fn notes_path() -> PathBuf {
 enum Mode {
     Serve { host: String, port: u16 },
     Chat,
+    /// ⭐ 跑一遍用例集，出成绩单（见 `eval.rs`）。
+    Eval { repeat: usize, quiet: bool },
 }
 
 fn main() {
@@ -69,6 +77,8 @@ fn run() -> i32 {
     let mut no_notes = false;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8090;
+    let mut repeat: usize = 1;
+    let mut quiet = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -76,6 +86,14 @@ fn run() -> i32 {
             "--live" => live = true,
             // ⚠️ 排障用：怀疑记忆那块在捣乱时把它摘掉
             "--no-notes" => no_notes = true,
+            "--quiet" => quiet = true,
+            "--repeat" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) => repeat = v,
+                    None => return usage("--repeat 后面要给个正整数"),
+                }
+            }
             "--host" => {
                 i += 1;
                 match args.get(i) {
@@ -109,6 +127,7 @@ fn run() -> i32 {
         }
         Some("serve") => Mode::Serve { host, port },
         Some("chat") => Mode::Chat,
+        Some("eval") => Mode::Eval { repeat, quiet },
         Some(other) => return usage(&format!("不认识的命令 {other}")),
         None => return help(),
     };
@@ -135,7 +154,9 @@ fn run() -> i32 {
         };
     }
 
-    let path = notes_path();
+    // ⭐⭐ **评测用【临时】笔记本** ——
+    //     ⛔ 不然「记名字」那条用例每跑一次就往**用户的真笔记本**里塞一条。
+    let path = if matches!(mode, Mode::Eval { .. }) { eval_notes_path() } else { notes_path() };
     let notebook = match FileNotebook::open(&path) {
         Ok(n) => n,
         Err(why) => {
@@ -208,6 +229,7 @@ where
             }
         },
         Mode::Chat => cli_chat(&app),
+        Mode::Eval { repeat, quiet } => eval::run(&app, repeat, quiet),
     }
 }
 
@@ -275,6 +297,7 @@ fn help() -> i32 {
          \x20 agentd demo                                    脱机演示（假大脑按脚本）\n\
          \x20 agentd serve [--live] [--host H] [--port N]    网页对话（默认 127.0.0.1:8090）\n\
          \x20 agentd chat  [--live]                          终端对话\n\
+         \x20 agentd eval  [--live] [--repeat N] [--quiet]     ⭐ 跑用例集出成绩单\n\
          \n\
          ⚠️ 不给 --live 就是假大脑（回声），只用来验管道，⛔ 不是智能。\n\
          ⭐ --live 的密钥只从环境变量读（默认 DASHSCOPE_API_KEY）；\n\

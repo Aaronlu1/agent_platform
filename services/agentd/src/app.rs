@@ -207,6 +207,18 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         Ok((heard, report))
     }
 
+    /// ⭐ **只清对话**（笔记本不动）—— 评测逐条跑要它。
+    ///
+    /// ⚠️ 不这么做的话，第二条用例会看到第一条的上下文 ⇒ **评测被污染**，
+    ///    而那个差别会被**算到模型头上**（其实是评测器造成的）。
+    pub fn reset_conversation(&self) {
+        let Ok(mut st) = self.state.lock() else { return };
+        let memories = st.brain.notebook().memories().unwrap_or_default();
+        let prompt = system_prompt(&self.persona, &st.brain.body_state(), &self.tools, &memories);
+        st.brain.reset_conversation(prompt);
+        st.last = None;
+    }
+
     /// 现在的 system 提示词（给人看的那一页）。
     pub fn prompt_text(&self) -> String {
         let Ok(st) = self.state.lock() else { return "（内部锁坏了）".to_string() };

@@ -30,12 +30,14 @@
 //! - 「-1 对应多少 m/s」「超出训练分布会摔」是**小脑**的账（它才是最后那道闸）。
 
 pub mod brain;
+pub mod eval;
 pub mod notes;
 pub mod port;
 pub mod prompt;
 pub mod tools;
 
 pub use brain::{Brain, TurnReport};
+pub use eval::{Check, Case};
 pub use notes::{rank, tokenize};
 pub use port::{
     Body, BodyState, Ear, Heard, Intent, Llm, LlmOutcome, Msg, NoEar, NoNotebook, NoVoice, Note, NoteSource, Notebook,
