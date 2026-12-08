@@ -34,6 +34,7 @@ help:
 	@echo "  make say T=\"…\"   ⭐ 让它念一句（宿主机扬声器，⛔ 不用点）"
 	@echo "  make talk S=3   ⭐ 说一句 → 听到它的回答（整条回路）"
 	@echo "  make rtalk S=3 N=2 ⭐⭐ 同上，但走那条 realtime 会话（⛔ 不过大脑）· 一条会话连着聊 N 轮"
+	@echo "  make e2e [WHAT=talk|rtalk|stream] ⭐⭐ 真机 e2e（⚠️ 要密钥 + 大脑起着 · 联网花钱）"
 	@echo "  make rec  S=3   录几秒再放回来（验麦克风）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
@@ -129,7 +130,16 @@ talk:
 rtalk:
 	@sh tools/audio.sh rtalk $(or $(S),3) $(or $(N),2)
 
-.PHONY: say rec talk rtalk
+# ⭐⭐ **真机 e2e**（三块判据：`/talk` 一次一轮 · 持续那一组 · 流式 + 插话打断）
+#    ⚠️ 要：**密钥在环境里** + **大脑起着**（另开一个窗口 `make serve LIVE=1`）
+#    ⛔ **不进 `make check`** —— 那三条铁律是"不联网、不花钱"（见 tools/e2e.sh 的头部说明）
+#    ⭐ 判据：三条各自印"挂在哪条判据上"· 有任何一条挂 ⇒ 退出 **2**（能当 CI 判据）
+#       ⚠️ 前置没配（没密钥/大脑没起）⇒ 退出 **3**（⭐ "环境没配"和"这条路坏了"**形状不一样**）
+WHAT ?=
+e2e:
+	@sh tools/e2e.sh $(or $(WHAT),all)
+
+.PHONY: say rec talk rtalk e2e
 
 fmt:
 	@cargo fmt --all

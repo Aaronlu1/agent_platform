@@ -44,6 +44,7 @@
 
 ⭐ **判据现状**：`make check` 退出 0 · **247 条测试** · 分层**四条** · **feature 八套组合** · **0 警告** · clippy 过。
 ⭐ **真模型**：`make eval LIVE=1 REPEAT=3` —— 🧪 **两个场景各 100%**（小小白 **30/30** · 鸭子 **24/24**）· 退出码 **0**（2026-12-08）。
+⭐⭐ **真机 e2e**：`make e2e`（三条判据 · 要另开窗口起着 `make serve LIVE=1`）—— 🧪 2026-12-08 退出码 **0**。
 
 ## ⭐⭐ 评测：平台**出决策**的地方
 
@@ -297,6 +298,8 @@ export DASHSCOPE_API_KEY='…'      # ⛔ 只放环境变量，别写进任何�
 make live                          # 一次真对话（验鉴权 + 流式 + 工具调用）
 make measure                       # ⭐ 量三个数：图片输入 / TTS 端点 / 拼装式延时
 make measure WHAT=tts              # 只量某一个（image / tts / latency / all）
+make e2e                           # ⭐⭐ **真机 e2e**：三条判据 —— 一次一轮 · 持续那一组 · 流式+打断
+make e2e WHAT=stream               # 只跑一条（talk / rtalk / stream）· ⚠️ 要先起着 `make serve LIVE=1`
 ```
 
 ⭐ **`make measure` 的一个设计**：它**分得清失败的方式** ——
