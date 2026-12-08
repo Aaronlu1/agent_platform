@@ -35,6 +35,8 @@ pub mod notes;
 pub mod port;
 pub mod prompt;
 pub mod tools;
+/// WebSocket 协议（RFC 6455）—— ⭐ 纯字节逻辑（帧的边界/掩码/分片最容易写错，所以能单测）
+pub mod ws;
 
 pub use brain::{Brain, TurnReport};
 pub use eval::{Check, Case};
