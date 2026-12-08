@@ -39,6 +39,10 @@ pub mod notes;
 pub mod tts;
 #[cfg(feature = "asr")]
 pub mod asr;
+// ⭐ **realtime 会话**（持续双向）—— ⚠️ 形状和 `tts`/`asr`（一问一答）**不一样**：
+//    它是"管子开着、两边同时在动"，所以是**单独一档**（见 core::port::Session 的注释）。
+#[cfg(feature = "session")]
+pub mod ws_session;
 
 // ⛔ 脱机测的地基 —— **故意不做 feature**（小 · 无依赖 · 每个场景的判据都要它）
 pub mod fake;
@@ -52,6 +56,8 @@ pub mod scenario;
 
 #[cfg(feature = "asr")]
 pub use asr::AsrHttp;
+#[cfg(feature = "session")]
+pub use ws_session::{SessionConfig, WsSession};
 pub use fake::{FakeBody, FakeLlm};
 // ⭐ 两份样例挂到 crate 根上（调用点就短一行：`brain_device::xiaoxiaobai()`）
 pub use scenario::{microduck, microduck_persona, xiaoxiaobai, xiaoxiaobai_persona};

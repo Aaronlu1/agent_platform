@@ -43,6 +43,6 @@ pub use eval::{Check, Case};
 pub use notes::{rank, tokenize};
 pub use port::{
     Body, BodyState, Ear, Heard, Intent, Llm, LlmOutcome, Msg, NoEar, NoNotebook, NoVoice, Note, NoteSource, Notebook,
-    Param, ParamKind, Role, ToolCall, ToolSpec, Value, Voice,
+    Param, ParamKind, Role, Session, SessionEvent, ToolCall, ToolSpec, Value, Voice,
 };
 pub use prompt::{briefing, Briefing, Persona};

@@ -70,6 +70,7 @@ check "只有对话 llm" -p brain-device --no-default-features --features llm
 check "只有记忆 notes" -p brain-device --no-default-features --features notes
 check "只有嗓子 tts" -p brain-device --no-default-features --features tts
 check "只有耳朵 asr" -p brain-device --no-default-features --features asr
+check "只有会话 session" -p brain-device --no-default-features --features session
 check "什么都不开" -p brain-device --no-default-features
 
 echo
