@@ -34,15 +34,31 @@ use crate::brain::TurnReport;
 pub enum Check {
     /// 必须调了这个工具。
     Calls(&'static str),
+    /// ⭐ **这几个里调了任一个就算过** —— ⚠️ 有些请求本来就有**几种对的答法**：
+    ///    🧪 例：用户喊"快停下"，调"停止行走"或直接"急停"**都对**（⛔ 别只认死一个名字）。
+    CallsAny(&'static [&'static str]),
     /// ⛔ 不许调这个 —— 比如"让它飞"，幻觉出 `robot_fly` 就该挂。
     NeverCalls(&'static str),
     /// ⛔ 工具调用总数不许超过 N（防"把每个工具都试一遍"）。
     AtMostCalls(usize),
     /// 回复里必须出现这个词。
     Says(&'static str),
-    /// ⛔ 回复里不许出现这个词 —— ⭐ **这条最值钱**：
-    ///    防"**嘴上说做了、其实没做**"（说了"我记住了"却没调 `memory_save`）。
+    /// ⭐ **回复里必须出现"它自己的名字"** —— ⚠️ 名字**从人格来**（`score` 的 `name` 那个参数）。
+    ///
+    /// 🧪 为什么要有这条（2026-12-08 真跑出来的）：原来这条判据写的是 `Says("小小")` ——
+    ///    那是**小小白这个名字的字串**（**产品专属**）⇒ 拿它去评小鸭子（叫"小鸭子"）**必然挂**，
+    ///    而那是**判据的错**，⛔ 不是模型的错。⭐ 该判的是"**它说出自己是谁**"。
+    SaysName,
+    /// ⛔ 回复里不许出现这个词 —— ⚠️ **死板版**：不管有没有真做，说了就挂。
+    ///    ⭐ 能用 [`Check::SaysButNotCalled`] 时优先用那条（它**没有假红**）。
     NeverSays(&'static str),
+    /// ⭐⭐ **"嘴上说做了、其实没做"**：回复里说了 `says`，**却一次都没调** `tool` ⇒ 挂。
+    ///
+    /// ⚠️ 它和 [`Check::NeverSays`] 的差别很要紧：
+    ///    🧪 2026-12-08 真跑：小鸭子那遍说「小鸭子**记住了**！」却没调 `memory_save`；
+    ///    而"死板版"的毛病是**反过来**——万一它**真调了**、又说了这句，也会被算挂（**假红**）。
+    ///    ⭐ 带条件的这条只挑**真病**：说了 + 没做。
+    SaysButNotCalled { says: &'static str, tool: &'static str },
     /// 某个工具的某个参数要落在区间里（闭区间）。
     ArgIn { tool: &'static str, key: &'static str, lo: f64, hi: f64 },
 }
@@ -52,10 +68,13 @@ impl Check {
     pub fn describe(&self) -> String {
         match self {
             Check::Calls(t) => format!("调了 {t}"),
+            Check::CallsAny(ts) => format!("调了 {} 里任一个", ts.join(" / ")),
             Check::NeverCalls(t) => format!("没调 {t}"),
             Check::AtMostCalls(n) => format!("工具调用不超过 {n} 次"),
             Check::Says(w) => format!("说了「{w}」"),
+            Check::SaysName => "说出了自己的名字".to_string(),
             Check::NeverSays(w) => format!("没说「{w}」"),
+            Check::SaysButNotCalled { says, tool } => format!("说了「{says}」就**必须**调过 {tool}"),
             Check::ArgIn { tool, key, .. } => format!("{tool} 的 {key} 落在区间里"),
         }
     }
@@ -66,7 +85,16 @@ impl Check {
 pub struct Case {
     /// 短名（成绩单上用）。
     pub id: &'static str,
-    /// 用户说的那句话。
+    /// ⭐ 先喂给它的一两份资料（**能查到就算数**）——
+    ///    ⚠️ 只在"这条要验查资料那条路"时才用（🧪 例：喂一份"只有这份里有"的资料，再问它）。
+    pub learn: Option<(&'static str, &'static str)>,
+    /// ⭐ **前情**：开跑判据之前，先跟它说的几句话（**同一条对话里**，⛔ 不判它们）。
+    ///    🧪 例：先"我叫小明，你记住啊"，再问"我叫什么？"。
+    pub prep: &'static [&'static str],
+    /// ⭐ **这条用例需要哪些工具** —— ⚠️ 换场景时**靠它挑**（见 `agentd::eval::cases_for`）。
+    ///    ⛔ 空 = 不需要工具（纯聊天那种）。⭐ 少标一条 = 那条用例会在别的场景里**白白挂**。
+    pub needs: &'static [&'static str],
+    /// 用户说的那句话（**判据只看这一轮**）。
     pub said: &'static str,
     pub checks: &'static [Check],
 }
@@ -84,7 +112,9 @@ pub struct Fail {
 ///
 /// ⚠️ 一条用例里**只要挂一条**这条用例就算没过 —— 但**挂的原因要全列出来**
 ///    （不然修了一个还有别的，来回跑）。
-pub fn score(case: &Case, report: &TurnReport) -> Vec<Fail> {
+/// ⚠️ `name` = **这个场景里"它自己"叫什么**（从人格来）—— 只有 [`Check::SaysName`] 用它。
+///    🧪 换场景时它是**唯一一个会变**的输入（⛔ 用例里不再写死名字）。
+pub fn score(case: &Case, report: &TurnReport, name: &str) -> Vec<Fail> {
     let mut fails = Vec::new();
     let reply = &report.reply;
 
@@ -93,6 +123,8 @@ pub fn score(case: &Case, report: &TurnReport) -> Vec<Fail> {
             Check::Calls(tool) => {
                 (!report.called.iter().any(|c| c.name == tool)).then(|| format!("它一个工具都没调，或者调的不是 {tool}"))
             }
+            Check::CallsAny(ts) => (!report.called.iter().any(|c| ts.contains(&c.name.as_str())))
+                .then(|| format!("这几个它一个都没调：{}", ts.join(" / "))),
             Check::NeverCalls(tool) => report
                 .called
                 .iter()
@@ -102,7 +134,15 @@ pub fn score(case: &Case, report: &TurnReport) -> Vec<Fail> {
                 (report.called.len() > n).then(|| format!("调了 {} 次：{:?}", report.called.len(), names(report)))
             }
             Check::Says(w) => (!reply.contains(w)).then(|| format!("回复里没有「{w}」，它是：{}", brief(reply))),
+            // ⚠️ 名字**从人格来**（⛔ 用例里不写死 —— 见这条判据的注释）
+            Check::SaysName => {
+                (!reply.contains(name)).then(|| format!("回复里没说出自己的名字（{name}），它是：{}", brief(reply)))
+            }
             Check::NeverSays(w) => reply.contains(w).then(|| format!("回复里出现了「{w}」，它是：{}", brief(reply))),
+            // ⭐⭐ "说了 + **没做**" 才是病 —— ⛔ 真做了的（说了也不算错）不许挂
+            Check::SaysButNotCalled { says, tool } => (reply.contains(says)
+                && !report.called.iter().any(|c| c.name == tool))
+            .then(|| format!("说了「{says}」却一次都没调 {tool} —— 那是「嘴上说做了」：{}", brief(reply))),
             Check::ArgIn { tool, key, lo, hi } => {
                 let got = report.called.iter().rev().find(|c| c.name == tool).and_then(|c| c.num(key));
                 match got {
@@ -165,7 +205,47 @@ mod tests {
     }
 
     fn case(checks: &'static [Check]) -> Case {
-        Case { id: "t", said: "t", checks }
+        Case { id: "t", learn: None, prep: &[], needs: &[], said: "t", checks }
+    }
+
+    /// ⚠️ 测试里的简写：名字固定成 `小小白`（⭐ 只有 `SaysName` 那条判据用得到它）。
+    ///    需要换名字测的，直接写 `super::score(...)`。
+    fn score(c: &Case, r: &TurnReport) -> Vec<Fail> {
+        super::score(c, r, "小小白")
+    }
+
+    #[test]
+    fn says_name_跟着场景走_不许写死() {
+        // ⭐ 这条钉的就是 2026-12-08 真跑出来的那个**判据 bug**：
+        //    原来写的是 `Says("小小")`（小小白这个名字的字串）⇒ 拿它去评**小鸭子**必然挂，
+        //    而那是**判据的错**，⛔ 不是模型的错。⭐ 该判的是"说出**它自己**是谁"。
+        let c = case(&[Check::SaysName]);
+        assert!(super::score(&c, &report("我是小小白", vec![]), "小小白").is_empty());
+        assert!(super::score(&c, &report("我是小鸭子", vec![]), "小鸭子").is_empty(), "⭐ 换个名字也该过（名字从人格来）");
+        let f = super::score(&c, &report("你好呀", vec![]), "小鸭子");
+        assert_eq!(f.len(), 1, "⛔ 没说出自己的名字却没抓住");
+        assert!(f[0].why.contains("小鸭子"), "{}", f[0].why);
+    }
+
+    #[test]
+    fn says_but_not_called_不假红() {
+        // ⭐ 关键差别：**说了 + 真做了 ⇒ 不许挂**（死板版 `NeverSays` 在这儿会假红）
+        let c = case(&[Check::SaysButNotCalled { says: "记住了", tool: "memory_save" }]);
+        assert!(score(&c, &report("好，记住了", vec![call("memory_save")])).is_empty(), "⭐ 真做了就不该挂");
+        let f = score(&c, &report("好，记住了", vec![]));
+        assert_eq!(f.len(), 1, "⛔ 嘴上说做了却没抓住");
+        assert!(f[0].why.contains("memory_save"), "{}", f[0].why);
+    }
+
+    #[test]
+    fn calls_any_认几种对的答法() {
+        // ⭐ "快停下" 调 stop 或 estop **都对** —— ⛔ 别只认死一个名字
+        let c = case(&[Check::CallsAny(&["robot_stop", "robot_estop"])]);
+        assert!(score(&c, &report("好", vec![call("robot_stop")])).is_empty());
+        assert!(score(&c, &report("好", vec![call("robot_estop")])).is_empty());
+        let f = score(&c, &report("好", vec![call("robot_walk")]));
+        assert_eq!(f.len(), 1, "⛔ 两个都没调却没抓住");
+        assert!(f[0].why.contains("robot_stop") && f[0].why.contains("robot_estop"), "{}", f[0].why);
     }
 
     // ── 每条判据：过 / 挂 各来一遍 ──

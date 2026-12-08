@@ -335,6 +335,14 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         self.session.is_some()
     }
 
+    /// ⭐ **这个场景现在能用的工具有哪些**（⛔ 不是"目录里写了哪些" —— **开关也算进去**）。
+    ///
+    /// ⚠️ 判据：它和**拼提示词**用的是**同一份来源**（`briefing` 里那条 `enabled(can_move)`）⇒ ⛔ 不许漂。
+    ///    🧪 评测靠它挑用例（见 `crate::eval::cases_for`）：场景里没有的工具 ⇒ 那条用例**跳过**。
+    pub fn available_tools(&self) -> Vec<String> {
+        self.catalog.enabled(self.persona.can_move).iter().map(|t| t.name.to_string()).collect()
+    }
+
     /// ⭐ **喂一份资料**（⛔ 不涉及怎么呈现）→ `(记忆条数, 知识库篇数)`。
     #[allow(dead_code)]
     pub fn learn(&self, title: &str, text: &str) -> Result<(usize, usize), String> {
