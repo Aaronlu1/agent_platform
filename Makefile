@@ -93,6 +93,9 @@ live:
 
 # ⭐ 量三个数（决定语音走甲还是走乙）—— ⚠️ 同样会花钱，也**不在 make check 里**。
 # ⚠️ 没额度时它量不出结论，但**会自己认这个错**（⛔ 不甩一屏红让人以为处处都坏）。
+# ⭐ WHAT 可选：all（默认）· image · tts · latency · asr · models（慢）
+#    ⭐ opt —— 「丙」两个杠杆（enable_thinking / 流水线）
+#    ⭐ ws  —— 「甲」第一步：验 openssl s_client 那条 WS 隧道
 measure:
 	@cargo run -q -p brain-device --example measure -- $(or $(WHAT),all)
 

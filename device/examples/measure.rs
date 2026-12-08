@@ -35,6 +35,7 @@ use std::time::Instant;
 
 use brain_core::port::{Llm, Msg, Voice};
 use brain_device::b64;
+use brain_device::json::Json;
 use brain_device::transport::Transport;
 use brain_device::{CurlTransport, LlmHttp};
 
@@ -129,6 +130,10 @@ fn main() -> ExitCode {
         "image" => verdicts.push(measure_image(&ctx)),
         "tts" => verdicts.push(measure_tts(&ctx)),
         "latency" => verdicts.push(measure_latency(&ctx)),
+        // ⭐ 「丙」：**先不碰 WebSocket，把 HTTP 那条压延时**（两个杠杆 —— 见 `docs/实时语音-方案.md` §3）
+        "opt" | "optimize" => verdicts.push(measure_optimize(&ctx)),
+        // ⭐ 「甲」第一步：`openssl s_client` 隧道通不通（⛔ 不写协议）
+        "ws" => verdicts.push(measure_ws_tunnel(&ctx)),
         // ⚠️ 这条**不进 `all`** —— 它要逐个探一百多个模型，慢且会花一点额度。
         "models" => verdicts.push(measure_models(&ctx)),
         "asr" => verdicts.push(measure_asr(&ctx)),
@@ -1049,5 +1054,645 @@ fn measure_latency(ctx: &Ctx) -> Verdict {
         v.notes.push("⚠️ 而且这还是**没有播放**的账：真出声还要加一层播放缓冲".into());
     }
 
+    v
+}
+
+// ═══════════════ ⭐⭐ 「丙」：⛔ 不碰 WebSocket，先把 HTTP 那条压延时 ═══════════════
+//
+// 见 `docs/实时语音-方案.md` §2（丙）· §3 第一步。两个杠杆：
+//   ① `enable_thinking:false` 对**文字对话**的影响（🧪 带图那次：16.9 s → 1.0 s）
+//   ② **流水线**：一出**第一句完整**就交 TTS（⛔ 不等全篇说完）
+//
+// ⭐ 为什么值得先量：这两个杠杆**都很便宜**，而且它们量出来的数**可能直接把
+//    「手写 WebSocket 帧编解码」的必要性消掉**（同 `cmemory/01` 那条"先量再决定"）。
+
+/// 一次**流式**回复量出来的几个时刻。
+struct Streamed {
+    /// 模型开始出话（"首字"）
+    first_ms: Option<u128>,
+    /// ⭐ **第一句说完** —— 流水线就卡在这个点上
+    first_sentence_ms: Option<u128>,
+    /// 那句话本身（要拿它去喂 TTS —— 数字得对得上，⛔ 不能用一句写死的假话）
+    first_sentence: String,
+    /// 整条回复说完
+    total_ms: u128,
+    text: String,
+    err: Option<String>,
+}
+
+/// 找到**第一句话的结束位置**（返回**含终止符**的字节下标）。
+///
+/// ⚠️ 只认中文句号/问号/叹号 + ASCII 的 `!` `?` + 换行 —— ⛔ **不认 `.`**：
+///    流式攒字的时候，"3." 这种半截小数点会**假触发**（把一句切成两半）。
+fn first_sentence_end(text: &str) -> Option<usize> {
+    for (i, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n') {
+            return Some(i + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// 流式问一次，把"首字 / 第一句 / 整句"三个时刻都记下来。
+///
+/// ⚠️ 为什么自己写而不用 [`Ctx::post`]：那个**只留前 700 字节**（够"看一眼形状"），
+///    ⛔ 不够攒出一句完整的话来。这里是**为了攒话**才另起一炉。
+fn stream_reply(ctx: &Ctx, label: &str, body: &str) -> Streamed {
+    let url = ctx.url("/chat/completions");
+    let headers = vec![
+        ("Content-Type", "application/json".to_string()),
+        ("Authorization", format!("Bearer {}", ctx.key)),
+    ];
+    let started = Instant::now();
+    let mut s = Streamed {
+        first_ms: None,
+        first_sentence_ms: None,
+        first_sentence: String::new(),
+        total_ms: 0,
+        text: String::new(),
+        err: None,
+    };
+
+    let mut on_line = |line: &str| {
+        let Some(rest) = line.strip_prefix("data:") else { return };
+        let rest = rest.trim();
+        if rest.is_empty() || rest == "[DONE]" {
+            return;
+        }
+        let Ok(v) = brain_device::json::parse(rest) else { return };
+        let delta = v
+            .get("choices")
+            .and_then(Json::as_arr)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(Json::as_str);
+        let Some(d) = delta else { return };
+        if d.is_empty() {
+            return;
+        }
+        let now = started.elapsed().as_millis();
+        if s.first_ms.is_none() {
+            s.first_ms = Some(now);
+        }
+        s.text.push_str(d);
+        if s.first_sentence_ms.is_none() {
+            if let Some(end) = first_sentence_end(&s.text) {
+                s.first_sentence_ms = Some(now);
+                s.first_sentence = s.text[..end].trim().to_string();
+            }
+        }
+    };
+
+    if let Err(why) = ctx.transport.post_lines(&url, &headers, body, &mut on_line) {
+        s.err = Some(why);
+    }
+    s.total_ms = started.elapsed().as_millis();
+    if s.text.is_empty() && s.err.is_none() {
+        s.err = Some("它一个字都没出（⚠️ 看上面原样回来的东西）".to_string());
+    }
+
+    println!(
+        "   {label}：首字 {} · 第一句 {} · 整句 {} ms",
+        ms(s.first_ms),
+        ms(s.first_sentence_ms),
+        s.total_ms
+    );
+    s
+}
+
+fn ms(v: Option<u128>) -> String {
+    match v {
+        Some(v) => format!("{v} ms"),
+        None => "（没出来）".to_string(),
+    }
+}
+
+/// 拼一条流式对话的请求体（`thinking = Some(false)` 就是**关思考**那一版）。
+fn chat_body(model: &str, ask: &str, thinking: Option<bool>) -> String {
+    let mut items = vec![
+        ("model", Json::str(model)),
+        ("stream", Json::Bool(true)),
+        ("max_tokens", Json::num(256.0)),
+        (
+            "messages",
+            Json::Arr(vec![Json::obj(vec![("role", Json::str("user")), ("content", Json::str(ask))])]),
+        ),
+    ];
+    if let Some(t) = thinking {
+        items.push(("enable_thinking", Json::Bool(t)));
+    }
+    brain_device::json::write(&Json::obj(items))
+}
+
+/// TTS 一次，并把音频**真的下下来** ⇒ `(生成 ms, 下载 ms, 字节)`。
+///
+/// ⚠️ 两跳都要量：TTS 只给一个**预签名 URL**（🧪 实测），下载是另一跳。
+fn tts_once(ctx: &Ctx, text: &str) -> Result<(u128, u128, usize), String> {
+    let body = brain_device::json::write(&Json::obj(vec![
+        ("model", Json::str("qwen3-tts-flash")),
+        ("input", Json::obj(vec![("text", Json::str(text)), ("voice", Json::str("Cherry"))])),
+    ]));
+    let p = ctx.post(
+        "TTS（原生形状）",
+        &ctx.native_url("/services/aigc/multimodal-generation/generation"),
+        &body,
+    );
+    if let Some(e) = &p.err {
+        return Err(format!("TTS 没过：{e}"));
+    }
+    if p.is_no_quota() || p.is_no_such_model() {
+        return Err(format!("TTS 没量到（{}）", truncate(p.body.trim(), 120)));
+    }
+    let url = extract_audio_url(&p.body).ok_or_else(|| "TTS 通了，但响应里没找到音频 URL".to_string())?;
+    let t = Instant::now();
+    let bytes = ctx.transport.get(&url)?;
+    Ok((p.elapsed_ms, t.elapsed().as_millis(), bytes.len()))
+}
+
+fn measure_optimize(ctx: &Ctx) -> Verdict {
+    println!("═══ ⑥「丙」：⛔ 不碰 WebSocket，先把 HTTP 那条压延时 ═══");
+    println!("   ⭐ 两个杠杆（见 docs/实时语音-方案.md §3 第一步）：");
+    println!("      ① enable_thinking:false 对**文字**对话的影响");
+    println!("      ② 流水线：一出**第一句完整**就交 TTS（⛔ 不等全篇）");
+    println!("   ⚠️ 这里量的是**上界**（优化后的最好情况），⛔ 不是「已经这么做了」。\n");
+
+    let mut v = Verdict::new("⑥ 丙：HTTP 那条的两个杠杆");
+    let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "qwen3.8-flash".to_string());
+    let ask = "用两句话介绍一下你自己";
+    println!("   模型 {model} · 同一个问题：「{ask}」\n");
+
+    // ── ① 现状（不关思考）vs 关掉思考 ──
+    let a = stream_reply(ctx, "①A 现状（不关思考）", &chat_body(&model, ask, None));
+    let b = stream_reply(ctx, "①B enable_thinking:false", &chat_body(&model, ask, Some(false)));
+    println!();
+
+    for (tag, s) in [("①A 不关思考", &a), ("①B 关思考", &b)] {
+        if let Some(f) = s.first_ms {
+            v.numbers.push((format!("{tag} · 首字（体感用这个）"), f));
+            v.numbers.push((format!("{tag} · 整句"), s.total_ms));
+        } else {
+            v.notes.push(format!("⚠️ {tag} 没出话：{}", s.err.clone().unwrap_or_default()));
+        }
+    }
+    if let (Some(fa), Some(fb)) = (a.first_ms, b.first_ms) {
+        let saved = fa.saturating_sub(fb);
+        v.notes.push(format!("⭐ 杠杆①：首字 **省了 {saved} ms**（{fa} → {fb}）"));
+        // ⚠️ 质量**必须一起看** —— 省延时不能把话省没了（这条方案里写明了要看）
+        v.notes.push(format!("   ⚠️ 质量自己看一眼：A「{}」", truncate(a.text.trim(), 80)));
+        v.notes.push(format!("                        B「{}」", truncate(b.text.trim(), 80)));
+    } else if a.err.as_deref().is_some_and(|e| e.contains("403")) {
+        v.notes.push("⚠️ 这次量不了 —— 没额度（403）".into());
+    }
+
+    // ── ② 流水线：**第一句一出来就交 TTS** ──
+    //    用 B 那次（⭐ 我们本来就该关思考），它没出话就退回 A
+    let best = if b.first_sentence_ms.is_some() { &b } else { &a };
+    let Some(first_sentence_ms) = best.first_sentence_ms else {
+        v.notes.push("⚠️ 第一句都没攒出来（模型那边的问题）⇒ 流水线量不了".into());
+        return v;
+    };
+
+    let sent = best.first_sentence.clone();
+    match tts_once(ctx, &sent) {
+        Ok((g, dl, n)) => {
+            let total = first_sentence_ms + g + dl;
+            v.numbers.push(("② 流水线 · 第一句的 TTS 生成".to_string(), g));
+            v.numbers.push(("② 流水线 · 第一句的音频下载".to_string(), dl));
+            v.headline =
+                Some((format!("② 流水线体感（第一句 {first_sentence_ms} + TTS {g} + 下载 {dl}）"), total));
+            v.got = true;
+            v.notes.push(format!("   ⭐ 第一句是「{}」（音频 {n} 字节）", truncate(&sent, 40)));
+
+            // 对照：**现状**（等整篇说完才交 TTS）
+            let whole = best.text.trim().to_string();
+            match tts_once(ctx, &whole) {
+                Ok((g2, dl2, _)) => {
+                    let now_total = best.total_ms + g2 + dl2;
+                    v.notes.push(format!(
+                        "⭐ 对照「现状」：整句 {} + TTS {g2} + 下载 {dl2} = **{now_total} ms**",
+                        best.total_ms
+                    ));
+                    v.notes.push(format!(
+                        "⭐ 杠杆②：**省了 {} ms**（{now_total} → {total}）—— 这就是「一出第一句就交 TTS」换来的",
+                        now_total.saturating_sub(total)
+                    ));
+                    v.notes.push(
+                        "   （对照那条也是真量的 —— 拿**整篇回复**去打 TTS，⛔ 不是拿现成数凑）".to_string(),
+                    );
+                }
+                Err(why) => v.notes.push(format!("⚠️ 对照那条的 TTS 没过：{why}")),
+            }
+        }
+        Err(why) => v.notes.push(format!("⚠️ 第一句的 TTS 没过：{why}")),
+    }
+    v
+}
+
+// ═══════════════ ⭐⭐ 「甲」第一步：验 `openssl s_client` 这条**隧道** ═══════════════
+//
+// 见 `docs/实时语音-方案.md` §3 第二步。⭐ 这一步**⛔ 不写 realtime 协议** ——
+// 只验"管子通不通"：**写一个帧进去、把一个帧读回来**。
+// 不通的话，甲这条路直接判死，省掉后面那一整套会话状态机。
+//
+// ## 为什么要另起一炉（不用 `Ctx::post`）
+//
+// `Ctx::post` 走的是 **HTTP/1.1 一问一答**（curl）。而这里要的是：
+// **一条长连接上双向收发**，而且服务端会**主动推**东西（`session.created`）。
+// ⇒ 得自己起 `openssl s_client` 当 TLS 隧道，两头挂管道。
+//
+// ⚠️ 要专门验的**边界**（方案 §3 列的三条）：
+// 1. 帧很长（几千字节）时 `s_client` 会不会**缓冲住不放**？
+// 2. **对方不发东西**时会怎样（⛔ 不许把整个程序挂住）？
+// 3. 收尾干不干净（子进程能不能利索地杀掉）？
+
+/// RFC 6455 §5.3：**客户端 → 服务端**的帧**必须掩码**。
+///
+/// ⚠️ 掩码**不是为了保密**（§5.3 原话：是防"代理被缓存投毒"）——
+///    所以这里用**固定的键**也合法。⭐ 但让它**随长度变**，免得撞上服务端什么怪异校验。
+fn ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80 | opcode]; // FIN = 1
+    let len = payload.len();
+    if len < 126 {
+        out.push(0x80 | len as u8);
+    } else if len < 65_536 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let key = [0x1f, (len & 0xff) as u8, 0x3d, ((len >> 8) & 0xff) as u8];
+    out.extend_from_slice(&key);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ key[i % 4]);
+    }
+    out
+}
+
+/// 一个收下来的帧（⭐ 只够这一步用：⛔ 不解分片续帧那套）。
+struct Frame {
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+impl Frame {
+    /// 从攒下来的字节流里试着取一个**完整**帧；不够长就 `None`（⚠️ 不丢数据）。
+    fn take(buf: &mut Vec<u8>) -> Option<Frame> {
+        let total = frame_len(buf)?;
+        if buf.len() < total {
+            return None;
+        }
+        let opcode = buf[0] & 0x0f;
+        let masked = buf[1] & 0x80 != 0;
+        // ⚠️ 服务端**不该**掩码（RFC：服务端 → 客户端的帧不许掩码）——
+        //    真收到掩码帧就照规矩留 4 字节键，并且**如实说出来**（那是个异常信号）
+        let head = if masked {
+            if buf[1] & 0x7f == 126 {
+                8
+            } else if buf[1] & 0x7f == 127 {
+                14
+            } else {
+                6
+            }
+        } else if buf[1] & 0x7f == 126 {
+            4
+        } else if buf[1] & 0x7f == 127 {
+            10
+        } else {
+            2
+        };
+        let payload = buf[head..total].to_vec();
+        buf.drain(..total);
+        Some(Frame { opcode, payload })
+    }
+
+    fn is_text(&self) -> bool {
+        self.opcode == 0x1
+    }
+    fn is_ping(&self) -> bool {
+        self.opcode == 0x9
+    }
+    /// 帧里那种 `{"type":"…"}` 的**事件名**（读不出来就说读不出来）。
+    fn event_type(&self) -> String {
+        brain_device::json::parse(&String::from_utf8_lossy(&self.payload))
+            .ok()
+            .and_then(|v| v.get("type").and_then(Json::as_str).map(str::to_string))
+            .unwrap_or_else(|| format!("（非 JSON / 没有 type；前 60 字节：{}）", truncate(&String::from_utf8_lossy(&self.payload), 60)))
+    }
+}
+
+/// 缓冲区里**是否有完整的一帧**（⭐ 和 [`Frame::take`] 用同一套长度规则）。
+fn frame_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let masked = buf[1] & 0x80 != 0;
+    let base = buf[1] & 0x7f;
+    let (len, at) = if base == 126 {
+        if buf.len() < 4 {
+            return None;
+        }
+        (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4)
+    } else if base == 127 {
+        if buf.len() < 10 {
+            return None;
+        }
+        let mut b8 = [0u8; 8];
+        b8.copy_from_slice(&buf[2..10]);
+        (u64::from_be_bytes(b8) as usize, 10)
+    } else {
+        (base as usize, 2)
+    };
+    Some(at + if masked { 4 } else { 0 } + len)
+}
+
+// ⚠️ 原来这儿有个 `pump`（"把窗口等满再算时间"）—— 🧪 它量的时间戳是假数，
+//    已经换成下面的 [`pump_until`]（一到就停）。
+
+/// 一边收、一边**瞄**：`cond` 一成立就立刻停，返回**到那一刻**的毫秒数。
+///
+/// ⚠️⚠️ 为什么不能用 `pump` + 事后算时间 —— 🧪 **第一版就是这么量错的**：
+///    `pump` 会**把整个窗口等满**，于是"首包耗时"量出来永远正好等于窗口长度（1500 ms）。
+///    那是个**看着像结论的假数**（同 `cmemory/01` 那条"检查器自己会撒谎"）。
+fn pump_until(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: &mut Vec<u8>,
+    ms: u64,
+    cond: impl Fn(&[u8]) -> bool,
+) -> Option<u128> {
+    let started = Instant::now();
+    let deadline = started + std::time::Duration::from_millis(ms);
+    loop {
+        if cond(buf) {
+            return Some(started.elapsed().as_millis());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        // ⚠️ 一小口一小口地等 —— 这样"它回来了"能在 25 ms 的粒度上看出来
+        let slice = left.min(std::time::Duration::from_millis(25));
+        if let Ok(chunk) = rx.recv_timeout(slice) {
+            buf.extend_from_slice(&chunk);
+        }
+    }
+}
+
+/// ⭐⭐ 「甲」第一步：**只验隧道**（⛔ 不写 realtime 协议）。
+fn measure_ws_tunnel(ctx: &Ctx) -> Verdict {
+    println!("═══ ⑦「甲」第一步：openssl s_client 这条隧道通不通 ═══");
+    println!("   ⛔ 不写 realtime 协议 —— 只验：**写一个帧进去、把一个帧读回来**\n");
+
+    let mut v = Verdict::new("⑦ 甲第一步：WS 隧道（s_client 当管子）");
+
+    // ── 端点：把 WS 的 host / path 从 base 推出来 ──
+    let host = ctx
+        .base
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if host.is_empty() {
+        v.notes.push("⚠️ 从 LLM_BASE_URL 里推不出 host ⇒ 跳过".into());
+        return v;
+    }
+    let model = std::env::var("WS_MODEL").unwrap_or_else(|_| "qwen3.8-omni-flash-realtime".to_string());
+    let path = format!("/api-ws/v1/realtime?model={model}");
+    println!("   host {host} · path {path}\n");
+
+    // ── 起隧道 ──
+    // ⚠️ `-quiet`：不打会话信息（那会污染 stdout 上我们真正要读的字节）；
+    //    OpenSSL 3 里它**同时**打开 `-ign_eof`（stdin 关了也继续读）——
+    //    ⭐ 对我们正合适：写完就不关，等着读。
+    // ⛔ key **不进 argv**（走环境变量传给它？不行 —— openssl 没有那种选项）⇒
+    //    key 写在**握手请求体**里、从 **stdin** 进去（ps 看不见 ✓）。
+    let mut child = match std::process::Command::new("openssl")
+        .args(["s_client", "-connect", &format!("{host}:443"), "-servername", &host, "-quiet", "-ign_eof"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            v.notes.push(format!("⚠️ 起不了 openssl：{e}"));
+            return v;
+        }
+    };
+
+    // 读侧：一个线程把 stdout **连续**往通道里送（⭐ 这样"对方不发东西"也不会把我们挂住）
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let stdout = child.stdout.take().expect("stdout 管道");
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut r = stdout;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 写侧：握手用**RFC 6455 的示例 key** —— ⭐ 这样 `Sec-WebSocket-Accept`
+      // 有个**已知向量**可以对（`s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`）
+    let rfc_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: {rfc_key}\r\nSec-WebSocket-Version: 13\r\n\
+         Authorization: Bearer {}\r\n\r\n",
+        ctx.key
+    );
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().expect("stdin 管道");
+        if let Err(e) = stdin.write_all(req.as_bytes()) {
+            v.notes.push(format!("⚠️ 握手写不进去：{e}"));
+            let _ = child.kill();
+            return v;
+        }
+        let _ = stdin.flush();
+    }
+
+    // ── ① 读握手响应（⭐ 一到就停，"首包"才量得准）──
+    let mut buf: Vec<u8> = Vec::new();
+    let head_at = pump_until(&rx, &mut buf, 1500, |b| b.windows(4).any(|w| w == b"\r\n\r\n"));
+    let Some(head_at) = head_at else {
+        v.notes.push(format!(
+            "⛔ 1.5 s 内没收到完整的握手响应（收到 {} 字节）—— ⚠️ 隧道这一层就没通",
+            buf.len()
+        ));
+        let _ = child.kill();
+        return v;
+    };
+    let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("上面刚确认过");
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let status = head.lines().next().unwrap_or("").to_string();
+    println!("   ← {status}（{head_at} ms）");
+    for line in head.lines().skip(1).take(4) {
+        println!("   ← {line}");
+    }
+    v.numbers.push(("① 握手 101（首包）".to_string(), head_at));
+    v.notes.push(format!("⭐ 握手：{status}"));
+
+    if !status.contains("101") {
+        // ⚠️ 不是 101 ⇒ 服务端原话要带上（401 是 key，403 是没额度/没开通，404 是路径）
+        v.notes.push(format!("⛔ 不是 101 ⇒ 这条路按这个形状走不通。原话：{}", truncate(&head, 300)));
+        let _ = child.kill();
+        return v;
+    }
+    // ⭐ 对**已知向量**（RFC 6455 §1.3 那个例子：key 是 `dGhlIHNhbXBsZSBub25jZQ==` ⇒ accept 应该是下面这个）
+    // ⚠️ 常量**小写写**：比较时把响应也转小写 ⇒ 不用逐字对大小写
+    // 🧪 第一版这里把向量抄错了（少了一个 `t`）⇒ 明明对上了却报"对不上"。
+    //    ⭐ 假红比漏红更缠人 —— 它让人去查一个不存在的问题。判据的**常量**也要当真东西核一遍。
+    const RFC_VECTOR: &str = "s3pplmbitxaq9kygzzhzrbk+xoo=";
+    let accept_ok = head.to_ascii_lowercase().contains(RFC_VECTOR);
+    v.notes.push(format!(
+        "{} `Sec-WebSocket-Accept` 和 RFC 的已知向量**{}**（说明这真是按 RFC 6455 握的手）",
+        if accept_ok { "✅" } else { "⚠️" },
+        if accept_ok { "对上了" } else { "对不上 —— ⚠️ 要么服务端不按 RFC，要么中间有东西" }
+    ));
+    if !accept_ok {
+        let got: String = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-accept"))
+            .unwrap_or("（响应里没有这一行）")
+            .to_string();
+        v.notes.push(format!("     实际是：{got}"));
+    }
+
+    // 握手的头之后可能**紧跟**着第一个帧 ⇒ 剩下的字节留在 `buf` 里
+    buf.drain(..head_end + 4);
+
+    // ── ② 读服务端推来的帧（`session.created`）──
+    let mut frames_read = 0usize;
+    let mut session_created = false;
+    for _ in 0..2 {
+        if Frame::take(&mut buf).is_none() {
+            // ⭐ 一有整帧就停（⛔ 不把窗口等满 —— 那样时间戳没意义）
+            let _ = pump_until(&rx, &mut buf, 1500, |b| frame_len(b).is_some_and(|n| b.len() >= n));
+        }
+        let Some(f) = Frame::take(&mut buf) else { break };
+        frames_read += 1;
+        let ev = f.event_type();
+        println!(
+            "   ← 帧 #{}：opcode {:#x}（{}）· {} 字节 · type={ev}",
+            frames_read,
+            f.opcode,
+            if f.is_text() { "文本" } else { "⚠️ 不是文本帧" },
+            f.payload.len()
+        );
+        if f.is_ping() {
+            // ⚠️ 收到 Ping **必须回 Pong**（否则对面的心跳会把我们掐了）
+            let pong = ws_frame(0xA, &f.payload);
+            if let Some(stdin) = child.stdin.as_mut() {
+                use std::io::Write as _;
+                let _ = stdin.write_all(&pong);
+            }
+            println!("   → 回了 Pong（RFC：收到 Ping 必须回）");
+        }
+        if ev.contains("session.created") {
+            session_created = true;
+            // ⭐ 顺手把服务端**自己说的**那些配置抄下来（方案 §1.3 就是靠它定的）
+            let text = String::from_utf8_lossy(&f.payload);
+            let has_vad = text.contains("server_vad");
+            let has_pcm = text.contains("\"pcm\"");
+            let has_asr = text.contains("input_audio_transcription");
+            v.notes.push(format!(
+                "   ⭐ 它自己说的：VAD={} · 裸 PCM={} · 自带字幕={}",
+                if has_vad { "✅有" } else { "⚠️没看到" },
+                if has_pcm { "✅" } else { "⚠️没看到" },
+                if has_asr { "✅" } else { "⚠️没看到" }
+            ));
+        }
+    }
+    if frames_read == 0 {
+        v.notes.push("⛔ 握手过了，但**一个帧都没读回来** —— ⚠️ 隧道单向？".into());
+        let _ = child.kill();
+        return v;
+    }
+    let _ = session_created;
+
+    // ── ③ 写一个帧进去，看它认不认 ──
+    // ⚠️ 用的是**协议里真有的**一条：`session.update`（只改音色，⛔ 不碰音频）
+    let update = r#"{"type":"session.update","session":{"voice":"Tina"}}"#;
+    let frame = ws_frame(0x1, update.as_bytes());
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        let ok = stdin.write_all(&frame).and_then(|_| stdin.flush());
+        match ok {
+            Ok(()) => println!("   → 写了 session.update（{} 字节帧）", frame.len()),
+            Err(e) => {
+                v.notes.push(format!("⛔ 帧写不进去：{e}"));
+                let _ = child.kill();
+                return v;
+            }
+        }
+    }
+    let t_write = pump_until(&rx, &mut buf, 1500, |b| frame_len(b).is_some_and(|n| b.len() >= n));
+    match Frame::take(&mut buf) {
+        Some(f) => {
+            let ev = f.event_type();
+            if let Some(ms) = t_write {
+                v.numbers.push(("③ 写一个帧 → 读回一个帧".to_string(), ms));
+            }
+            v.notes.push(format!("⭐ 写帧之后回来的：type={ev}（✅ **双向通了**）"));
+            v.got = true;
+        }
+        None => {
+            v.notes.push("⚠️ 写了帧，1.5 s 内**什么都没回来** —— ⚠️ 单向可读、写进去没人理".into());
+        }
+    }
+
+    // ── ④ 边界：**几 KB 的大帧**会不会被 `s_client` 缓冲住 ──
+    //    方案 §3 点名要验的一条。用一条**合法**的 `session.update` 塞 8 KB 说明文字。
+    let big_text = "这是一句用来把帧撑大的说明，反复说：".repeat(300); // ≈ 8 KB
+    let big = brain_device::json::write(&Json::obj(vec![
+        ("type", Json::str("session.update")),
+        ("session", Json::obj(vec![("instructions", Json::str(&big_text))])),
+    ]));
+    let frame = ws_frame(0x1, big.as_bytes());
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        if stdin.write_all(&frame).and_then(|_| stdin.flush()).is_err() {
+            v.notes.push("⛔ 大帧写不进去".into());
+        } else {
+            println!("   → 写了一个 **{} 字节**的大帧（≈8 KB 文字）", frame.len());
+        }
+    }
+    let t_big = pump_until(&rx, &mut buf, 2000, |b| frame_len(b).is_some_and(|n| b.len() >= n));
+    match Frame::take(&mut buf) {
+        // ⚠️ 回 `session.updated` 是成功；回 `error` **也**算"帧到了"（它读到了才可能报错）
+        //    ⇒ 这条判据要的是"**大帧没被缓冲住**"，⛔ 不是"服务端喜欢我这条"
+        Some(f) => {
+            let ev = f.event_type();
+            v.notes.push(format!(
+                "⭐ 大帧（{} 字节）：{} 内有回应（type={ev}）⇒ ⚠️ **没被卡住**",
+                frame.len(),
+                ms(t_big)
+            ));
+        }
+        None => v.notes.push(format!(
+            "⚠️ 大帧（{} 字节）发出去 2 s **没有回应** ⇒ ⚠️ 可能就是方案里担心的「缓冲住不放」",
+            frame.len()
+        )),
+    }
+
+    // ── ⑤ 收尾：子进程利不利索 ──
+    let t_kill = Instant::now();
+    let _ = child.kill();
+    let _ = child.wait();
+    v.notes.push(format!("⭐ 收尾：杀子进程 + wait {} ms（✅ 没有僵尸）", t_kill.elapsed().as_millis()));
     v
 }
