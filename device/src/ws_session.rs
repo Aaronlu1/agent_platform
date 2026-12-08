@@ -32,6 +32,10 @@
 //!    **一去不回的闩**（`done`）⇒ 🧪 第二轮说了话，它**一点反应都没有**（⚠️ 症状是"什么都没发生"，
 //!    最难查的那种）。⭐ 修法：`speech_started` / `response.created` 一响就**把闩松开**（见 `map_event`），
 //!    而且**一轮完了之后那些尾巴事件不许挡住新一轮**（见 `next_event`）。
+//! 5. ⭐⭐ **`wait_ms=0`（"只收已经来的"）那一次也得去挪通道** —— ⛔ 别只在"等到了"那一路挪。
+//!    ⚠️ 当年的 `pump` 就是这样 ⇒ 🧪 网页那个节奏（每 ~100 ms 来收一次、`wait_ms=0`）下
+//!    **一个字都收不到**（判据看着"没报错"，其实是空的）。
+//!    ⚠️ 而且**脱机判据抓不到它**：假会话不理会 `wait_ms` ⇒ ⭐ 这种错只能被真机逼出来。
 //!
 //! ## ⭐ 采样率（⚠️ 这是**这条连接**的规矩，⛔ 不是平台的）
 //!
@@ -216,10 +220,11 @@ impl WsSession {
                 Ok(Some(Frame::Close(c, r))) => return Err(format!("对面关了：{c} {r}")),
                 Ok(Some(_)) => continue, // 二进制等：这条协议用不上
                 Ok(None) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    if !self.pump(100) && Instant::now() >= deadline {
+                    // ⭐ **先挪一次**（不等）—— 通道里**可能已经有东西了**。
+                    //    ⚠️⛔ 这一步不能省：`ms=0`（"只收已经来的"）那次要是只靠"等到了才挪"，
+                    //    会**永远看不见**已经到了的字节（🧪 真机逼出来的，见模块文档坑 5）。
+                    let got = self.pump(if Instant::now() >= deadline { 0 } else { 100 });
+                    if !got && Instant::now() >= deadline {
                         return Ok(None);
                     }
                 }
@@ -229,17 +234,20 @@ impl WsSession {
     }
 
     /// 尽量收一点进来；`false` = 这段时间里一个字节都没有
+    ///
+    /// ⚠️ **`ms=0` 也要把"已经躺在通道里"的挪出来** —— ⛔ 别只在"等到了"那一路挪：
+    ///    收的那一方（`next_event(0)`，网页那个节奏）就是靠这一下才看得见东西的。
     fn pump(&mut self, ms: u64) -> bool {
-        match self.rx.recv_timeout(Duration::from_millis(ms)) {
-            Ok(chunk) => {
-                self.buf.extend_from_slice(&chunk);
-                while let Ok(c) = self.rx.try_recv() {
-                    self.buf.extend_from_slice(&c);
-                }
-                true
-            }
-            Err(_) => false,
+        let mut got = false;
+        if let Ok(chunk) = self.rx.recv_timeout(Duration::from_millis(ms)) {
+            self.buf.extend_from_slice(&chunk);
+            got = true;
         }
+        while let Ok(c) = self.rx.try_recv() {
+            self.buf.extend_from_slice(&c);
+            got = true;
+        }
+        got
     }
 }
 

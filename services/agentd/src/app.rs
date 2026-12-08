@@ -150,7 +150,10 @@ impl Talker {
 /// ⭐ **已经开着的**那些会话 + 各自"最后一次被用到"是什么时候。
 #[derive(Default)]
 struct Talks {
-    open: HashMap<u64, Live>,
+    /// ⚠️ 每条挂在 `Arc<Mutex<…>>` 上 —— ⭐ 这样才能**攥表的锁只一下**。
+    ///    为什么非要这样：`feed`（喂）和 `events`（收）本来就**同时**进行（见 `Talker`），
+    ///    ⛔ 谁都**不许把对方堵在门外**（🧪 接口第一版就是这么错的 —— 见 `talk_events` 那段注释）。
+    open: HashMap<u64, Arc<Mutex<Live>>>,
     /// 号从 1 往上发（⚠️ 0 留给"没拿到号"）
     next_id: u64,
 }
@@ -166,14 +169,28 @@ struct Live {
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
 
 impl Talks {
+    /// ⭐ 拿某条会话（**只攥一下表的锁**：拿出来的是**那条自己的**锁）。
+    /// ⛔ 表锁**不许**攥着去等人 —— 那会把别的会话、把喂音频全堵住。
+    fn get(&self, id: u64) -> Option<Arc<Mutex<Live>>> {
+        self.open.get(&id).cloned()
+    }
+
     /// ⭐ 把闲着太久的收干净 —— ⚠️ 顺手做（每次有 `/talk/*` 请求进来就扫一遍），⛔ 不另起线程。
+    ///
+    /// ⚠️ 用 `try_lock`：**正忙的那条跳过**（它显然不闲）—— ⛔ 别在这儿等着它。
     fn sweep(&mut self) {
         let now = Instant::now();
-        let stale: Vec<u64> =
-            self.open.iter().filter(|(_, l)| now.duration_since(l.last) > IDLE_LIMIT).map(|(id, _)| *id).collect();
+        let stale: Vec<u64> = self
+            .open
+            .iter()
+            .filter(|(_, l)| l.try_lock().map(|g| now.duration_since(g.last) > IDLE_LIMIT).unwrap_or(false))
+            .map(|(id, _)| *id)
+            .collect();
         for id in stale {
-            if let Some(mut l) = self.open.remove(&id) {
-                let _ = l.talker.hang_up();
+            if let Some(l) = self.open.remove(&id) {
+                if let Ok(mut g) = l.try_lock() {
+                    let _ = g.talker.hang_up();
+                }
             }
         }
     }
@@ -563,7 +580,7 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             talks.sweep();
             talks.next_id += 1;
             let id = talks.next_id;
-            talks.open.insert(id, Live { talker, last: Instant::now() });
+            talks.open.insert(id, Arc::new(Mutex::new(Live { talker, last: Instant::now() })));
             id
         };
         Response::json(200, json::write(&Json::obj(vec![("id", Json::num(id as f64))])))
@@ -574,11 +591,16 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         let Some(id) = form_u64(&req.body, "id") else {
             return Response::json(400, json_err("缺少 id（那是 /talk/open 发给你的号）"));
         };
-        let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
-        talks.sweep();
-        let Some(live) = talks.open.get_mut(&id) else {
+        // ⚠️ 攥**表的**锁只一下（拿那条自己的锁就放）—— ⛔ 别攥着表去喂（那会"把别的会话堵住"）
+        let live = {
+            let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
+            talks.sweep();
+            talks.get(id)
+        };
+        let Some(live) = live else {
             return Response::json(404, json_err("这个号没有开着的会话（⚠️ 关了 · 或者闲着太久被收了）"));
         };
+        let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
         live.last = Instant::now();
 
         // ⭐ 静音那一路 —— "我说完了"要靠它（见 [`Talker::hush`]）
@@ -616,37 +638,46 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         }
     }
 
-    /// ⭐ 把**已经来的、以及等得到的**事件收出来（最多等 `wait_ms`：默认 1200 · 上限 3000）。
+    /// ⭐ 把**已经来的、以及（最多等一小会儿的）**事件收出来。
+    ///
+    /// ⚠️ `wait_ms` 默认 **0**（只收已经来的）· 上限 **500** —— ⛔ **故意不看太久**：
+    ///    收和**喂**走的是**同一条会话**，⚠️ 谁都不许把对方堵住（⭐ 流式界面就是每 ~100 ms 喂一块、
+    ///    同时也每 ~100 ms 来收一次）。⛔ 想"等很久"的壳子该做的是**多来几次**，不是让一次看很久。
     ///
     /// ⚠️ 音频只能走 base64（⛔ 不是"顺手"—— JSON 装不了裸字节）。
-    /// ⭐ 壳子的用法：**灌 → 收（收到 `done` 或等满）→ 该说的说、该放的放 → 再灌**。
+    /// ⭐ 壳子的用法：**喂 → 收 → 该说的说、该放的放 → 接着喂**（一直转，直到挂断）。
     fn talk_events(&self, req: &Request) -> Response {
         let Some(id) = form_u64(&req.body, "id") else {
             return Response::json(400, json_err("缺少 id"));
         };
-        let wait_ms = form_u64(&req.body, "wait_ms").unwrap_or(1200).min(3000);
+        let wait_ms = form_u64(&req.body, "wait_ms").unwrap_or(0).min(500);
 
-        // ⚠️ **先把这条挪出表**，用完再放回去 —— ⛔ 别攥着整张表的锁去等事件（那会把**别的**会话也卡住）。
-        //    代价：同一个号**同时只能有一个请求在收**（另一个会拿到 404）。
-        //    ⭐ 一个壳子一条会话，够用；⛔ 不值得为并发去把这件事搞复杂。
+        // ⚠️ 攥**表的**锁只一下（同 `talk_feed`）；⭐ 这条会话**自己的**锁攥到收完 ——
+        //    免得同一条会话被两个请求同时收，事件被摊开、壳子看糊涂。
+        // ⚠️⚠️ 教训（接口第一版就是这么错的）：原来写的是"把它**挪出表**、用完再放回"——
+        //    结果**收的那几百毫秒里，喂会拿到 404**。⭐ 是**流式界面**把这个 bug 逼出来的。
         let live = {
             let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
             talks.sweep();
-            talks.open.remove(&id)
+            talks.get(id)
         };
-        let Some(mut live) = live else {
-            return Response::json(
-                404,
-                json_err("这个号现在拿不到会话（⚠️ 关了 · 被收了 · 或者另一个请求正拿着它）"),
-            );
+        let Some(live) = live else {
+            return Response::json(404, json_err("这个号没有开着的会话（⚠️ 关了 · 或者闲着太久被收了）"));
         };
+        let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+        live.last = Instant::now();
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut evs: Vec<Json> = Vec::new();
         let mut turn_done = false;
-        while Instant::now() < deadline {
-            // ⭐ 一次最多等 300 ms —— ⛔ 别把整个窗口都花在等第一个事件上（这一轮里的事件是**连着来**的）
-            let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(300) as u64;
+        loop {
+            // ⭐ 一条都还没收到 ⇒ 可以等一会儿（最多 300 ms）；**已经在出东西了 ⇒ 不再等**，
+            //    ⛔ 一口气把攒下的事件交完（这一轮里的事件本来就是**连着来**的）
+            let left = if evs.is_empty() {
+                deadline.saturating_duration_since(Instant::now()).as_millis().min(300) as u64
+            } else {
+                0
+            };
             match live.talker.next(left) {
                 Ok(Some(SessionEvent::Heard(t))) => evs.push(kind_text("heard", t)),
                 Ok(Some(SessionEvent::Spoken(t))) => evs.push(kind_text("spoken", t)),
@@ -663,15 +694,16 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
                     turn_done = true;
                     break;
                 }
-                Ok(None) => {} // ⚠️ 这 300 ms 里没动静 —— 接着等剩下的
-                // ⚠️ 管子坏了 ⇒ **把这条收掉**（`live` 就地丢掉，它的 `Drop` 会把子进程杀干净），并如实说
-                Err(why) => return Response::json(502, json_err(&format!("那条会话出问题了（已经收掉）：{why}"))),
+                Ok(None) => break, // ⭐ 手头已经没东西了 —— ⛔ 别再等（要等就下次再来）
+                // ⚠️ 管子坏了 ⇒ **把这条从表里摘掉**（摘掉 + 我这份用完 ⇒ 引用归零 ⇒ `Drop` 会把子进程杀干净）
+                Err(why) => {
+                    self.talks.lock().unwrap_or_else(|e| e.into_inner()).open.remove(&id);
+                    return Response::json(502, json_err(&format!("那条会话出问题了（已经摘掉了）：{why}")));
+                }
             }
         }
 
-        // ⭐ 放回表里（**完了也放回** —— 一条会话是能连着聊的，⛔ 别在一轮完了就把它扔了）
-        live.last = Instant::now();
-        self.talks.lock().unwrap_or_else(|e| e.into_inner()).open.insert(id, live);
+        // ⚠️ 它**一直在表里** —— ⛔ 不用放回（收的时候不许把它挪走，见上面那段教训）
         Response::json(
             200,
             json::write(&Json::Obj(vec![
@@ -686,11 +718,17 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         let Some(id) = form_u64(&req.body, "id") else {
             return Response::json(400, json_err("缺少 id"));
         };
-        let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
-        talks.sweep();
-        match talks.open.remove(&id) {
-            Some(mut live) => {
-                let _ = live.talker.hang_up();
+        let live = {
+            let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
+            talks.sweep();
+            talks.open.remove(&id)
+        };
+        match live {
+            Some(live) => {
+                // ⭐ 摘出来之后再挂断（⛔ 别攥着表的锁去做收尾那种慢活）
+                if let Ok(mut g) = live.lock() {
+                    let _ = g.talker.hang_up();
+                }
                 Response::json(200, json::write(&Json::obj(vec![("ok", Json::Bool(true))])))
             }
             None => Response::json(404, json_err("这个号没有开着的会话")),
@@ -1025,6 +1063,29 @@ mod tests {
         assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&ms=999999"))).status, 400);
         // pcm 不是合法 base64
         assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&pcm=不是 base64"))).status, 400);
+    }
+
+    #[test]
+    fn 收的时候不许把喂挡在门外() {
+        // ⚠️⚠️ **回归判据**：接口第一版把会话"**挪出表**、用完再放回" —
+        //     ⇒ **收的那几百毫秒里，喂会拿到 404**。
+        //     ⭐ 是**流式界面**把这个 bug 逼出来的：喂和收本来就**同时**进行（每 ~100 ms 各一次）。
+        let a = app_with_two_turns();
+        let id = {
+            let res = a.handle(&req_form("/talk/open", ""));
+            json::parse(&res.body_str()).unwrap().get("id").and_then(Json::as_f64).unwrap() as u64
+        };
+        let feed = format!("id={id}&pcm={}", url_encode_pcm(&[0i16; 1600]));
+
+        assert_eq!(a.handle(&req_form("/talk/feed", &feed)).status, 200);
+        assert_eq!(a.handle(&req_form("/talk/events", &format!("id={id}&wait_ms=300"))).status, 200);
+        assert_eq!(a.handle(&req_form("/talk/feed", &feed)).status, 200, "⛔ 收过一轮之后，喂被挡在门外了");
+
+        // ⭐ 再按**流式界面那个节奏**交替几次（喂 → 收 → 喂 → 收 ……）
+        for _ in 0..3 {
+            assert_eq!(a.handle(&req_form("/talk/feed", &feed)).status, 200, "⛔ 喂被挡了");
+            assert_eq!(a.handle(&req_form("/talk/events", &format!("id={id}&wait_ms=0"))).status, 200, "⛔ 收被挡了");
+        }
     }
 
     /// 从 `/talk/events` 的响应里把事件的种类抠出来（`["heard","spoken","audio","done"]`）

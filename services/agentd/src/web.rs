@@ -185,6 +185,10 @@ audio{display:block;margin-top:.4rem;height:2rem;max-width:100%}
 .microw{display:flex;align-items:center;gap:.6rem;margin-top:.5rem}
 .mic{background:#2b3341}
 .mic:disabled{opacity:.5;cursor:default}
+.rtrow{display:flex;align-items:center;gap:.6rem;margin-top:.9rem}
+#rtbtn{background:#7a2b2b}
+#rtbtn:disabled{opacity:.5;cursor:default}
+.rtlog{margin-top:.4rem;max-height:14rem;overflow:auto;font-size:.9rem;line-height:1.5;white-space:pre-wrap}
 .did{color:#8fd48f}.no{color:#e0a35c}.err{color:#f08a8a;white-space:pre-wrap}
 form{display:flex;gap:.5rem;max-width:46rem}
 input{flex:1;padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
@@ -212,11 +216,16 @@ const PAGE_FORM: &str = r#"<form method="post" action="/chat" autocomplete="off"
 
 const PAGE_END: &str = "</body></html>\n";
 
-/// ⭐ **录音那一小块** —— ⛔ **两条路都配了就给两个按钮**：点哪个走哪条（⭐ 不替用户决定走哪条）。
+/// ⭐ **录音那一块** —— ⛔ **配了哪条就给哪个控件**：点哪个走哪条（⭐ 不替用户决定走哪条）。
 ///
-/// ⚠️ 按钮上那两个 `data-` 是给下面那段 JS 读的：
-///    `data-route` = 往哪儿发（`listen` = 旧的 HTTP 拼装 · `talk` = 那条 realtime 会话）·
-///    `data-rest` = 录完把标签还原成什么。
+/// | 控件 | 形状 | 走哪条 |
+/// |---|---|---|
+/// | `🎤 说一句` | 按一下说一句 | `/listen` —— ⭐ **走大脑**（工具/记忆/人格都在） |
+/// | `🎤 说一句（realtime）` | 按一下说一句 | `/talk` —— ⛔ 不经过大脑 |
+/// | ⭐⭐ `🔴 连着聊（realtime）` | **开一次、一直聊** | `/talk/open`+`/feed`+`/events`+`/close` —— ⛔ 不经过大脑 · ⭐ **边灌边收、插话能打断** |
+///
+/// ⚠️ 前两个按钮上那两个 `data-` 是给下面那段 JS 读的：
+///    `data-route` = 往哪儿发 · `data-rest` = 录完把标签还原成什么。
 fn mic_html(ear: bool, realtime: bool) -> String {
     let mut b = String::new();
     if ear {
@@ -229,7 +238,25 @@ fn mic_html(ear: bool, realtime: bool) -> String {
             "<button type=\"button\" class=\"mic\" data-route=\"talk\" data-rest=\"🎤 说一句（realtime）\">🎤 说一句（realtime）</button>\n",
         );
     }
-    format!("<div class=\"microw\">{b}<span id=\"micnote\" class=\"hint\"></span></div>{MIC_JS}")
+    // ⚠️ 一个按钮都没配就**连那块壳子也别给**（⛔ 别在页面上留个空 div，看着像坏了）
+    let one_shot = if b.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"microw\">{b}<span id=\"micnote\" class=\"hint\"></span></div>")
+    };
+    // ⭐⭐ **连着聊**那一块 —— ⚠️ 它和上面那几个按钮**不是一回事**：
+    //    那几个是"按一下说一句"，这个是**开一次、一直聊**（⭐ 边灌边收、插话能打断）。
+    //    ⚠️ 而且它**如实写着**"麦克风会一直开着"（⭐ 别让人点完才发现）
+    let rt = if realtime {
+        "<div class=\"rtrow\">\
+         <button type=\"button\" id=\"rtbtn\">🔴 连着聊（realtime）</button>\
+         <span id=\"rtnote\" class=\"hint\">⚠️ 点开就一直开着麦克风（再点一下停）</span>\
+         </div>\
+         <div id=\"rtlog\" class=\"rtlog\"></div>"
+    } else {
+        ""
+    };
+    format!("{one_shot}{rt}{MIC_JS}")
 }
 
 /// ⭐ **录音那段 JS**（这个文件里唯一一处 JS —— 两个按钮共用它）。
@@ -264,16 +291,59 @@ fn mic_html(ear: bool, realtime: bool) -> String {
 /// - `createScriptProcessor` **已废弃**，但所有现役浏览器都还支持，
 ///   而且**不需要再加载一个 worklet 模块文件**。自家用够了。
 /// - 录音**上限 30 秒** —— 再长请求体就太大了（而且说话也不用那么长）。
-/// - 这条路是**一次一轮**（发一次 = 一轮）。⭐ 要"边灌边收、能打断"得用持续那一组
-///   （`/talk/open` → `/feed` → `/events` → `/close`）—— ⚠️ 那个界面还没做（记在焦点页）。
+/// - ⚠️ `🔴 连着聊` 点开之后**麦克风是常开的**（⭐ 页面上如实写着这一点）——
+///   ⛔ 这是宿主机上的演示；上板那条路另有要求（**按需唤醒**，见 `cmemory/11-当前焦点.md`）。
+/// - ⚠️ **这一整块在这台机器上没法自动验**（没有 node、也没有浏览器）：
+///   🧪 自动验到的是**它调的那些接口**（持续那一组真机跑过）；⭐ 那段 JS 只做过**机械的括号配平**。
+///
+/// ## ⭐⭐ `🔴 连着聊` 那一块（**"持续双向"就在这儿**）
+///
+/// ⚠️ 上面那几个按钮是"按一下说一句"（**一次一轮**，会话用完就关）；
+///    这一块是**开一次、一直聊**：音频**一直**灌、事件**一直**收
+///    ⇒ ⭐ 断句交给**服务端的 VAD**，你插话时**服务端**会把它打断（⛔ 你什么都不用按）。
+///
+/// | 节奏 | 多快 | 为什么这么定 |
+/// |---|---|---|
+/// | **喂** | 每 ~85 ms 一块 | `createScriptProcessor` 每块 4096 帧 · ⚠️ 上一块没回来就**丢掉**这一块（⛔ 不排队：排队会让声音越来越旧） |
+/// | **收** | 每 ~120 ms 一次，`wait_ms=0` | ⭐ **只收已经来的** —— 服务端那条会话**同时还要喂**，⛔ 别叫它等（见 `App::talk_events` 那段） |
+/// | **放** | 排着队放 | ⭐ 用 WebAudio 的**时间轴**排（⛔ 不是来一块放一块：那样块跟块之间会一顿一顿） |
+///
+/// ⚠️ "打断"具体怎么落地：新一轮的第一个 `Heard` 一到 ⇒ **立刻把上一段声音停掉** ——
+///    ⭐ 这正是 `core::port::Session` 那条契约里写的"打断不用我们管，但要认得出来"。
 const MIC_JS: &str = r#"<script>
 (function () {
-  const note = document.getElementById('micnote');
+  // ⚠️ 下面这几个 `<span>`/`<div>` **配不配**由服务端定（比如只配了那条会话 ⇒ 就没有 `micnote`）
+  //    ⇒ 拿不到就给个**哑对象**：⛔ 免得"写一行字"把整段脚本弄崩
+  const note = document.getElementById('micnote') || {textContent: ''};
+  const rtnote = document.getElementById('rtnote');
+  const rtlog = document.getElementById('rtlog');
+  const rtbtn = document.getElementById('rtbtn');
   const MAX_S = 30;
   const btns = Array.prototype.slice.call(document.querySelectorAll('.mic'));
-  if (!navigator.mediaDevices || !window.AudioContext) {
+  const noAudio = !navigator.mediaDevices || !window.AudioContext;
+  // ⚠️ 往那块日志里写一律走 `textContent`（⛔ 别拼 innerHTML —— 那是注入的老路）
+  function log(txt) {
+    if (!rtlog) { return; }
+    const d = document.createElement('div');
+    d.textContent = txt;
+    rtlog.appendChild(d);
+    rtlog.scrollTop = rtlog.scrollHeight;
+  }
+  function setRt(txt) { if (rtnote) { rtnote.textContent = txt; } }
+  // ⚠️ 先夹到 [-1,1] 再转（⛔ 不夹的话超范围的样本会绕回去，听感是"咔咔"）
+  function toI16(samples) {
+    const pcm = new Int16Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return pcm;
+  }
+  if (noAudio) {
     btns.forEach(b => { b.disabled = true; });
+    if (rtbtn) { rtbtn.disabled = true; }
     note.textContent = '这个浏览器不支持录音';
+    setRt('这个浏览器不支持录音');
     return;
   }
   let rec = null;
@@ -305,12 +375,10 @@ const MIC_JS: &str = r#"<script>
     r.ctx.close();
     let n = 0; r.chunks.forEach(c => n += c.length);
     if (n < r.rate * 0.3) { note.textContent = '太短了，再多说一点'; return; }
-    const pcm = new Int16Array(n);
-    let i = 0;
-    for (const c of r.chunks) for (const x of c) {
-      const s = Math.max(-1, Math.min(1, x));
-      pcm[i++] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
+    const flat = new Float32Array(n);
+    let k = 0;
+    for (const c of r.chunks) { flat.set(c, k); k += c.length; }
+    const pcm = toI16(flat);
     note.textContent = '在想…';
     if (r.btn.dataset.route === 'talk') { sendTalk(pcm, r.rate); } else { sendListen(pcm, r.rate); }
   }
@@ -367,6 +435,128 @@ const MIC_JS: &str = r#"<script>
       out[i] = Math.round(s0 + (s1 - s0) * f);
     }
     return out;
+  }
+
+  // ────────── ② 🔴 **连着聊**（持续双向：边灌边收 · 插话能打断）──────────
+  //
+  // ⭐ 它和上面那一排"按一下说一句"的区别就一条：**会话不关**。
+  //    麦克风的音频**一直**往里灌、事件**一直**往外收 ⇒ ⭐ 断句交给服务端的 VAD，
+  //    你插话时它自己会停（⛔ 你什么按钮都不用按）。
+  //
+  // ⚠️ 两个节奏（⭐ 这是这一块唯一需要动脑的地方）：
+  //    · **喂**每 ~85 ms 一块（`createScriptProcessor` 每块 4096 帧）—— ⚠️ 一次只发一块，
+  //      没回来就**丢掉**这一块（⛔ 不排队：排队会让声音越来越旧）
+  //    · **收**每 ~120 ms 一次，而且 `wait_ms=0`（⭐ 只收已经来的 —— 服务端那边还要喂呢，⛔ 别叫它等）
+  let rt = null;  // {id, stream, ctx, proc, src, rate, busy, polling, srcs, next, lastHeard, poll}
+  if (rtbtn) { rtbtn.onclick = () => { rt ? rtStop() : rtStart(); }; }
+
+  async function rtStart() {
+    setRt('开一条会话…');
+    try {
+      const r0 = await fetch('/talk/open', {method: 'POST'});
+      const j0 = await r0.json();
+      if (j0.error) { setRt('⛔ ' + j0.error); return; }
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const ctx = new AudioContext();
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const src = ctx.createMediaStreamSource(stream);
+      rt = {id: j0.id, stream: stream, ctx: ctx, proc: proc, src: src, rate: ctx.sampleRate,
+            busy: false, polling: false, srcs: [], next: 0, lastHeard: '', poll: null};
+      proc.onaudioprocess = e => rtFeed(new Float32Array(e.inputBuffer.getChannelData(0)));
+      src.connect(proc); proc.connect(ctx.destination);
+      rtbtn.textContent = '⏹ 连着聊中…（再点一下停）';
+      setRt('⭐ 直接说话就行：它边听边答；⭐ 它说着的时候你插话，它会被打断');
+      log('⭐ 会话开着（号 ' + j0.id + '）—— ⚠️ 这条不经过大脑：没有工具/记忆/人格');
+      rt.poll = setInterval(rtPoll, 120);
+    } catch (e) { setRt('⛔ 起不来：' + e.message); rt = null; }
+  }
+
+  function rtFeed(block) {
+    if (!rt || rt.busy) { return; }   // ⚠️ 上一块还没回来 ⇒ **丢掉这一块**（⛔ 不排队）
+    const pcm16 = resample(toI16(block), rt.rate, 16000);
+    rt.busy = true;
+    fetch('/talk/feed', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'id=' + rt.id + '&pcm=' + b64(new Uint8Array(pcm16.buffer))
+    }).then(r => r.json()).then(j => { if (j.error) { setRt('⛔ ' + j.error); } })
+      .catch(e => { setRt('⛔ 灌不进去：' + e); })
+      .finally(() => { if (rt) { rt.busy = false; } });
+  }
+
+  async function rtPoll() {
+    if (!rt || rt.polling) { return; }   // ⚠️ 上一次还没回来就别再发（⛔ 别堆一串请求）
+    rt.polling = true;
+    try {
+      const r = await fetch('/talk/events', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: 'id=' + rt.id + '&wait_ms=0'
+      });
+      const j = await r.json();
+      if (j.error) { setRt('⛔ ' + j.error); return; }
+      (j.events || []).forEach(rtEvent);
+    } catch (e) { setRt('⛔ 收不到：' + e); }
+    finally { if (rt) { rt.polling = false; } }
+  }
+
+  function rtEvent(e) {
+    if (e.kind === 'heard') {
+      // ⭐⭐ **它在说的时候你开口了** ⇒ 服务端会把它打断（`interrupt_response`）。
+      //     我们这边要干的事：**把上一段声音掐掉** —— ⛔ 别让两段声音叠着说。
+      if (rtIsPlaying()) { rtStopPlay(); log('⛔（你那句把它打断了）'); }
+      rt.lastHeard = e.text;
+      setRt('👂 ' + e.text);            // ⭐ 你说的话**边听边显**（部分识别，一个字一个字涨）
+    } else if (e.kind === 'spoken') {
+      log('👂 ' + rt.lastHeard);          // ⭐ 到这儿才落进日志（partial 会刷屏）
+      log('🤖 ' + e.text);
+      setRt('⭐ 它在说…（你插话就能打断它）');
+    } else if (e.kind === 'audio') {
+      rtPlay(e.pcm_b64);                 // ⭐ 它那段声音**边到边放**
+    } else if (e.kind === 'done') {
+      setRt('⭐ 这一轮完了 —— 接着说就行');
+      log('──');
+    }
+  }
+
+  function rtIsPlaying() { return rt && rt.srcs.length > 0; }
+  function rtStopPlay() {
+    rt.srcs.forEach(s => { try { s.stop(); } catch (e) {} });
+    rt.srcs = []; rt.next = 0;
+  }
+  function rtPlay(str) {
+    // ⚠️ 小端 · **有符号**（⛔ 别把负数读成正的 —— 那样出来的是噪声）
+    const raw = atob(str), n = raw.length >> 1, pcm = new Int16Array(n);
+    for (let i = 0; i < n; i++) { pcm[i] = (raw.charCodeAt(2 * i) | (raw.charCodeAt(2 * i + 1) << 8)) << 16 >> 16; }
+    // ⭐ **排着队放**（⛔ 不是"来一块放一块" —— 那样块跟块之间会一顿一顿）
+    const buf = rt.ctx.createBuffer(1, n, 24000);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) { ch[i] = pcm[i] / 32768; }
+    const s = rt.ctx.createBufferSource();
+    s.buffer = buf; s.connect(rt.ctx.destination);
+    const at = Math.max(rt.ctx.currentTime + 0.08, rt.next);
+    s.start(at);
+    rt.next = at + buf.duration;
+    rt.srcs.push(s);
+    s.onended = () => { if (rt) { rt.srcs = rt.srcs.filter(x => x !== s); } };
+  }
+
+  async function rtStop() {
+    const r = rt; rt = null;            // ⚠️ 先摘状态：后面那些回调就不会再碰它
+    clearInterval(r.poll);
+    r.srcs.forEach(s => { try { s.stop(); } catch (e) {} });
+    r.proc.disconnect(); r.src.disconnect();
+    r.stream.getTracks().forEach(t => t.stop());
+    r.ctx.close();
+    // ⭐ 服务端那条也要关（⛔ 别留半死的连接 —— 它背后是个 openssl 子进程）。
+    //    ⚠️ 就算这儿没关成，服务端也会在**闲置 120 s** 之后自己把它收掉（换个页面/关掉标签页都算）。
+    await fetch('/talk/close', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'id=' + r.id
+    }).catch(() => {});
+    rtbtn.textContent = '🔴 连着聊（realtime）';
+    setRt('⭐ 会话关了');
   }
 })();
 </script>
@@ -531,27 +721,36 @@ mod tests {
     // ── ⭐⭐ 8.4 的判据（网页这一半）：**🎤 那条可以切到走会话**（而且两条并存）──
 
     #[test]
-    fn 两条都配了_就给两个按钮() {
+    fn 两条都配了_就给三个控件() {
         let a = app_with_session().with_ear(Arc::new(EarThatHears));
         let page = web(&a, &get("/")).body_str().to_string();
         assert!(page.contains("data-route=\"listen\""), "⛔ 有耳朵却没给旧那条的按钮：{page}");
         assert!(page.contains("data-route=\"talk\""), "⛔ 有会话却没给那条的按钮：{page}");
-        // ⭐ **如实标注**：那一条**不经过大脑**（这是它和旧那条最大的差别，⛔ 别让人以为它俩一样）
+        assert!(page.contains("id=\"rtbtn\""), "⛔ 有会话却没给「连着聊」那一块（⭐ 那才是持续双向）");
+        // ⭐ **如实标注**：那条**不经过大脑**（这是它和旧那条最大的差别，⛔ 别让人以为它俩一样）
         assert!(page.contains("不经过大脑"), "⛔ 页面上没说清那条不走大脑");
+        // ⚠️ **如实标注**：连着聊点开之后**麦克风是常开的**
+        assert!(page.contains("一直开着麦克风"), "⛔ 页面上没说清麦克风会一直开着");
     }
 
     #[test]
-    fn 只有会话时_只给那条的按钮() {
+    fn 只有会话时_不给走大脑那个按钮() {
         let page = web(&app_with_session(), &get("/")).body_str().to_string();
         assert!(page.contains("data-route=\"talk\""), "⛔ 有会话却没给按钮");
+        assert!(page.contains("id=\"rtbtn\""), "⛔ 有会话却没给「连着聊」那一块");
         assert!(!page.contains("data-route=\"listen\""), "⛔ 没耳朵却给了旧那条的按钮");
+        // ⭐ 有按钮 ⇒ 那块提示的壳子（`micnote`）也得在（⭐ 那些按钮的提示都往它里面写）
+        assert!(page.contains("id=\"micnote\""), "⛔ 有按钮却没有写提示的地方");
+        // ⚠️ 反过来：**一个按钮都没有**的时候，连那块壳子都不该给（那个测在下面那条里）
     }
 
     #[test]
-    fn 两条都没配_一个按钮都不给() {
+    fn 两条都没配_一个控件都不给() {
         // ⛔ 别给一个点了报错的按钮（同播放器那条）
         let page = web(&app(), &get("/")).body_str().to_string();
         assert!(!page.contains("data-route="), "⛔ 两条都没配却给了 🎤：{page}");
+        assert!(!page.contains("id=\"rtbtn\""), "⛔ 没配会话却给了「连着聊」：{page}");
+        assert!(!page.contains("<script>"), "⛔ 一个控件都没有，那段 JS 也不该在：{page}");
     }
 
     #[test]
