@@ -31,6 +31,9 @@ help:
 	@echo "  make chat      ⭐ 终端对话（假大脑）"
 	@echo "  make eval      ⭐⭐ 跑用例集出成绩单（⚠️ 要真模型；REPEAT=N 看稳定性）"
 	@echo "  make live      ⚠️ 拿真 key 打一次真模型（会花钱 / 用额度）"
+	@echo "  make say T=\"…\"   ⭐ 让它念一句（宿主机扬声器，⛔ 不用点）"
+	@echo "  make talk S=3   ⭐ 说一句 → 听到它的回答（整条回路）"
+	@echo "  make rec  S=3   录几秒再放回来（验麦克风）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
 	@echo "  make clippy    lint"
@@ -108,6 +111,19 @@ layers:
 #    所以"别的组合编不编得过"得单独查（判据做成机械检查）。
 features:
 	@sh tools/check-features.sh
+
+# ⭐ 宿主侧的**音频胶水**（⛔ 不是平台的一部分 —— 见 tools/audio.sh 的注释）。
+# ⚠️ 要先起着大脑：make serve LIVE=1（默认端口 8090，跟着 PORT 走）
+say:
+	@sh tools/audio.sh say "$(T)"
+
+rec:
+	@sh tools/audio.sh rec $(or $(S),3)
+
+talk:
+	@sh tools/audio.sh talk $(or $(S),3)
+
+.PHONY: say rec talk
 
 fmt:
 	@cargo fmt --all

@@ -126,6 +126,24 @@ brain-device = { path = "…", default-features = false, features = ["llm", "tts
 ⭐ **`fake`（假大脑 / 假躯体）故意不做 feature** —— 它小、无依赖，
 而且**每个场景的判据都要它**（"不接真 key 也能跑"）。
 
+## ⭐⭐ 前端：**三个壳，一个大脑**（逻辑一份都不许搬）
+
+| 前端 | 在哪 | 音频 | 判据 |
+|---|---|---|---|
+| **终端** | `make chat`（本仓库） | ✅ `make talk`（[tools/audio.sh](tools/audio.sh)：WSLg 录音 + Windows 放音） | 说一句 → 听到回答 |
+| **网页** | `make serve`（本仓库 · `web` feature） | ⚠️ 走浏览器（⚠️ 受 autoplay 政策管，要手点） | 见下面第三节 |
+| ⭐ **VSCode 插件**（壳） | ⚠️ **不在本仓库**：`D:\04_Project\05_company\04_workspace\04_Claude_Code_Workspace\robotagent` | ✅ 走**操作系统**（不受浏览器那套管） | 同下 |
+
+⭐ **大脑只有一份**：`agentd` 拿掉网页剩下的那半（`app.rs` 的界面 API）——
+🧪 判据就是 `cargo build -p agentd --no-default-features`（见下面那一节）。
+
+⚠️ **壳在外面 ⇒ 三条纪律得写在**它自己那份 `CLAUDE.md` 里（本仓库的判据盖不到它）：
+1. ⛔ **壳里不许有逻辑** —— 判据：**拿掉壳，本仓库 `make check` 一个字不动**
+2. ⛔ 壳**只调界面 API**（`/api/chat` · `/listen` · `/say` · `/prompt`），⛔ 不碰 brain 内部
+3. ⛔ 壳的 npm 工程**不进本仓库的 `make check`**（"不联网也能验"那条不能被它拖累）
+⭐ 形状照你那个 [`remote_build`](file:///D:/04_Project/05_company/04_workspace/04_Claude_Code_Workspace/remote_build) 插件（TS + `tsc` → `dist/` + `vsce package` · activitybar 视图 · `node:child_process` 起外部进程）——
+⛔ 只是把 `spawn(ssh, …)` 换成 **`fetch('http://127.0.0.1:8090/api/chat')`**（🧪 WSL2 的 localhost 转发**验过**：Windows 侧打得到 WSL 里的端口）。
+
 ## ⭐⭐ 换一个身体 = **换场景那一份**（⛔ core 一个字不改）
 
 `device/src/scenario.rs` —— **一个场景 = 一份目录（身体 + 会什么）+ 一份人格（它是谁）**：
@@ -297,15 +315,31 @@ make measure WHAT=tts              # 只量某一个（image / tts / latency / a
 
 ⚠️ **一条要记着的**（不是现在的问题，是以后的问题）：
 
-| 仓库 | 许可 |
-|---|---|
-| 本仓库 | **MIT** |
-| `radxa_platform` 的**软件** | **GPL v3** |
-| `radxa_platform` 的**硬件**（3D 模型等） | **CC BY-NC-SA 4.0**（⛔ 禁商用） |
+| 仓库 | 许可 | 出处 |
+|---|---|---|
+| 本仓库 | **MIT** | ✅ `LICENSE` 在仓库里 |
+| `radxa_platform` 的**软件** | ⚠️ **GPL v3**（**未经核实**） | ⛔ 那边**没有 `LICENSE` 文件**、README/CLAUDE/Cargo.toml 里也没写许可（🧪 2026-12-08 逐处找过）—— **这条只记在我们这边** |
+| `radxa_platform` 的**硬件**（3D 模型等） | **CC BY-NC-SA 4.0**（⛔ 禁商用） | 同上（待核） |
 
-⭐ 两个仓库现在**互相独立、没有代码复用** —— 所以**不冲突**，MIT 是干净的。
-⚠️ **但哪天要从 `radxa_platform` 抄代码进来**（比如它的 `core` 契约），
-那一部分就带着 GPL 来 —— ⭐ **GPL 有传染性**：混进去之后，
-**合起来那份分发时要按 GPL v3 走**。
-⇒ ⭐ **判据一句话**：**"这段代码是不是从 GPL 那边抄的？"**
-—— 「是」的话，那一份就不能只挂 MIT。
+⭐ 两个仓库原来**互相独立、没有代码复用** —— 所以**不冲突**，MIT 是干净的。
+⚠️ **但 2026-12-08 起这句不再完全成立**：甲那步要抄它的 `core/src/ws.rs`（见下一小节）。
+
+### ⭐ 抄上游代码这件事：**2026-12-08 起的实况**
+
+⚠️ 用户 2026-12-08 定：**甲的帧编解码抄上游那份**（`radxa_platform/core/src/ws.rs`）。
+⭐ 而查下来的三个事实（都把结论改了）：
+
+1. ⛔ **上游没有 `LICENSE` 文件** ⇒ "它是 GPL v3"这条**只记在我们这边**，出处待核
+2. 🧪 那份 `ws.rs` 的注释自己写着「**为什么自己写**：`webd` 是零依赖的…」 ⇒ ⭐ **它不是从第三方抄的**
+3. ⭐ **两个仓库是同一个作者**（`Aaronlu1` / `Aaronlu2026`）
+
+⇒ ⭐ **要点**：**版权人自己可以定这件事** —— 把**自己写的**代码按 MIT 再许可，和按 GPL 分发，两者都合法。
+**哪一条要你点头**（别默默选）：
+
+| | 做法 | 结果 |
+|---|---|---|
+| **A** | 按 **MIT** 再许可（文件头写明"来源 + 作者 = 你 + 按 MIT"） | ⭐ 本仓库仍是 MIT（和你那个 `remote_build` 插件一样） |
+| **B** | 真按 **GPL v3** 放（文件头带 GPL） | ⚠️ **仓库 LICENSE 那条要同步改成 GPL v3** —— 不然仓库自相矛盾，而且**合并分发时要按 GPL 走** |
+
+⇒ ⭐ **判据一句话**（这条不变）：**"这段代码是不是从 GPL 那边抄的？"** —— 「是」的话，那一份就不能只挂 MIT。
+⚠️ 而"抄没抄"**没有机械判据**（只能靠人记得）⇒ 所以每份抄来的文件**都要在文件头写明来源**。
