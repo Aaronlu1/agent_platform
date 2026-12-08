@@ -17,9 +17,10 @@
 //! | `response.audio_transcript.done` | [`SessionEvent::Spoken`] |
 //! | `response.audio.delta`（base64 PCM） | [`SessionEvent::Audio`] |
 //! | `response.done` | [`SessionEvent::Done`] |
-//! | 其余十来种（`speech_started` / `committed` / `content_part.*` …） | ⛔ **丢掉**（平台不认识，也不该认识） |
+//! | 其余十来种（`committed` / `content_part.*` …） | ⛔ **丢掉**（平台不认识，也不该认识） |
+//! | `speech_started` · `response.created` | ⛔ 也**不翻出去** —— ⭐ 但它俩一响就把「这一轮完了」那道闩**松开**（见坑 4） |
 //!
-//! ## ⚠️ 三个**踩过的坑**（写在这儿，免得下次重踩）
+//! ## ⚠️ 四个**踩过的坑**（写在这儿，免得下次重踩）
 //!
 //! 1. ⭐ **喂完必须补一段静音**：服务端的 VAD 靠「**静音 800 ms**」判"说完了"
 //!    （`silence_duration_ms: 800`）。🧪 喂完就停手 ⇒ 它**一直等、什么都不回**。
@@ -27,6 +28,10 @@
 //!    `Voice 'Cherry' is not supported`（realtime 默认 `Tina`，它有自己的音色表）。
 //! 3. ⚠️ **字幕字段叫 `stash`，而且它分两段语义**：讲话中 `text` 是空、`stash` 是**累计**；
 //!    commit 之后 `text` 变**累计**、`stash` 变**增量** ⇒ 拿"**非空优先**"读它。
+//! 4. ⭐⭐ **一条会话是"连着聊"的，⛔ 不是只服务一轮** —— 当年的实现把"这一轮完了"记成一个
+//!    **一去不回的闩**（`done`）⇒ 🧪 第二轮说了话，它**一点反应都没有**（⚠️ 症状是"什么都没发生"，
+//!    最难查的那种）。⭐ 修法：`speech_started` / `response.created` 一响就**把闩松开**（见 `map_event`），
+//!    而且**一轮完了之后那些尾巴事件不许挡住新一轮**（见 `next_event`）。
 //!
 //! ## ⭐ 采样率（⚠️ 这是**这条连接**的规矩，⛔ 不是平台的）
 //!
@@ -249,13 +254,23 @@ impl Session for WsSession {
     }
 
     fn next_event(&mut self, wait_ms: u64) -> Result<Option<SessionEvent>, String> {
-        if self.done {
-            return Ok(None); // ⭐ 说完就不再往外交（免得同一条被当两轮）
+        // ⭐⭐ 一轮完了以后，**这一轮的尾巴不再往外发**（免得同一条被当成两轮）——
+        //    ⚠️ 但⛔ **不能就此对后面的事不闻不问**：新一轮开始时 `map_event` 会把闩松开，
+        //    所以要**接着读**（把尾巴读完，才有机会碰到 `speech_started` / `response.created`）。
+        //    🧪 老实现是"`done` 就直接 `return Ok(None)`" ⇒ 第二轮**永远出不来**（见模块文档坑 4）。
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(text) = self.next_raw_text(left.as_millis() as u64)? else {
+                return Ok(None); // ⚠️ 这段时间里什么都没来 —— **不是错**
+            };
+            if let Some(ev) = map_event(&text, &mut self.heard, &mut self.done) {
+                return Ok(Some(ev));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
-        let Some(text) = self.next_raw_text(wait_ms)? else {
-            return Ok(None);
-        };
-        Ok(map_event(&text, &mut self.heard, &mut self.done))
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -284,6 +299,16 @@ fn map_event(text: &str, heard: &mut String, done: &mut bool) -> Option<SessionE
     let v = json::parse(text).ok()?;
     let ty = v.get("type").and_then(Json::as_str)?;
     match ty {
+        // ⭐⭐ **新一轮开始** ⇒ 把"这一轮完了"那道闩**松开**（一条会话是连着聊的，⛔ 不是只服务一轮）。
+        //    ⚠️ 两条都认（谁先到算谁）：`speech_started`（用户开口了）· `response.created`（它开始答了）。
+        //    ⭐ 顺带把上一轮的字幕累计**清掉** —— ⛔ 不清的话，新一轮的头几个字会拿去跟上一轮的整句比，
+        //      "没涨就不发"那条判断会变得没有意义（可能把新一轮的开头吞掉）。
+        //    ⛔ 这两条**本身不翻出去**（平台不认识它们，也不该认识）。
+        "input_audio_buffer.speech_started" | "response.created" => {
+            *done = false;
+            heard.clear();
+            None
+        }
         // ① 它**听到**的字（⚠️ 字段叫 `stash`！而且"非空优先"读 —— 见本文件开头的坑 3）
         "conversation.item.input_audio_transcription.delta" => {
             let now = nonempty(v.get("text").and_then(Json::as_str))
@@ -444,6 +469,48 @@ mod tests {
         let e = r#"{"type":"conversation.item.input_audio_transcription.delta","text":"","stash":"你好"}"#;
         assert!(map_event(e, &mut heard, &mut done).is_some(), "第一次该出");
         assert_eq!(map_event(e, &mut heard, &mut done), None, "⛔ 没涨就不该再发一条");
+    }
+
+    /// ⭐⭐ **一条会话连着聊两轮** —— 这条钉的就是"当年的病根"（闩一去不回）。
+    ///
+    /// ⚠️ 判据是**第二轮出得来**（不是"第一轮对" —— 那个上面那条已经钉着了）。
+    #[test]
+    fn 一条会话_第二轮要出得来() {
+        let mut heard = String::new();
+        let mut done = false;
+
+        // ── 第一轮 ──
+        let t1 = r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"第一句"}"#;
+        assert_eq!(map_event(t1, &mut heard, &mut done), Some(SessionEvent::Heard("第一句".into())));
+        assert_eq!(
+            map_event(r#"{"type":"response.done","response":{"status":"completed"}}"#, &mut heard, &mut done),
+            Some(SessionEvent::Done)
+        );
+        assert!(done, "第一轮该完");
+
+        // ── 第二轮：⭐ 用户又开口了 ⇒ 闩必须松开 ──
+        let start = r#"{"type":"input_audio_buffer.speech_started","audio_start_ms":0}"#;
+        assert_eq!(map_event(start, &mut heard, &mut done), None, "⛔ 这条本身不该翻出去");
+        assert!(!done, "⛔ 第二轮开始时闩没松开 —— 那第二轮就什么都出不来（这就是当年的病根）");
+        assert!(heard.is_empty(), "⛔ 上一轮的字幕要清掉，不然新一轮的头几个字会比出假的「没涨」");
+
+        let t2 = r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"第二句"}"#;
+        assert_eq!(map_event(t2, &mut heard, &mut done), Some(SessionEvent::Heard("第二句".into())), "⭐ 第二轮的字幕要出得来");
+        assert_eq!(
+            map_event(r#"{"type":"response.done","response":{"status":"completed"}}"#, &mut heard, &mut done),
+            Some(SessionEvent::Done),
+            "⭐ 第二轮的结尾也要出得来"
+        );
+    }
+
+    /// ⭐ `response.created`（它开始答了）**同样**算新一轮 —— ⚠️ 有些时候用户先不出声（比如我们灌的是合成音）。
+    #[test]
+    fn 它开始答了也算新一轮_闩一样松开() {
+        let mut heard = String::from("上一轮那句");
+        let mut done = true;
+        assert_eq!(map_event(r#"{"type":"response.created","response":{"id":"resp_2"}}"#, &mut heard, &mut done), None);
+        assert!(!done, "⛔ 它开始答了就是新一轮，闩得松开");
+        assert!(heard.is_empty(), "上一轮的字幕要清掉");
     }
 
     #[test]

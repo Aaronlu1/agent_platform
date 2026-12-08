@@ -248,7 +248,8 @@ fn run() -> i32 {
                     Ok(cfg) => {
                         println!("⭐ 会话（realtime）：{} —— `POST /talk` 走那条（⛔ 不经过 Brain）", cfg.path);
                         app.with_session(Arc::new(move || {
-                            brain_device::WsSession::open(&cfg).map(|s| Box::new(s) as Box<dyn brain_core::port::Session>)
+                            brain_device::WsSession::open(&cfg)
+                                .map(|s| Box::new(s) as Box<dyn brain_core::port::Session + Send>)
                         }))
                     }
                     Err(why) => {

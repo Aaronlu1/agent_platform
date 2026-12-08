@@ -146,8 +146,9 @@ pub fn page<L: Llm, B: Body, N: Notebook>(app: &App<L, B, N>, flash: Option<(boo
          这里放的是<b>长资料</b>。</p></details>"
     );
 
-    // ⛔ 没配耳朵时**不给录音按钮** —— 不给一个点了报错的按钮（同播放器那条）
-    let mic = if app.has_ear() { MIC_HTML } else { "" };
+    // ⛔ **两条路都没配**就不给录音按钮 —— ⛔ 别给一个点了报错的按钮（同播放器那条）。
+    //    ⭐ 配了就给按钮：**两条都配了给两个** —— 点哪个就走哪条（⛔ 不替用户决定走哪条）。
+    let mic = if app.has_ear() || app.has_session() { mic_html(app.has_ear(), app.has_session()) } else { String::new() };
 
     // ⭐ 名字**逃逸过**再进 HTML —— ⚠️ 它现在是**场景给的数据**了（原来是个写死的字面量，
     //    所以没逃逸也没事；一旦变成变量，这条就是"用户输入拼进 HTML"那条规矩的同类）。
@@ -182,8 +183,8 @@ h1{font-size:1.05rem;margin:0 0 .25rem;font-weight:600}
 .ok{color:#8fd48f;font-size:.85rem;margin:.4rem 0}
 audio{display:block;margin-top:.4rem;height:2rem;max-width:100%}
 .microw{display:flex;align-items:center;gap:.6rem;margin-top:.5rem}
-#mic{background:#2b3341}
-#mic:disabled{opacity:.5;cursor:default}
+.mic{background:#2b3341}
+.mic:disabled{opacity:.5;cursor:default}
 .did{color:#8fd48f}.no{color:#e0a35c}.err{color:#f08a8a;white-space:pre-wrap}
 form{display:flex;gap:.5rem;max-width:46rem}
 input{flex:1;padding:.6rem .75rem;border-radius:.5rem;border:1px solid #2b3341;
@@ -211,7 +212,27 @@ const PAGE_FORM: &str = r#"<form method="post" action="/chat" autocomplete="off"
 
 const PAGE_END: &str = "</body></html>\n";
 
-/// ⭐ **录音那一小块**（这个文件里唯一一处 JS）。
+/// ⭐ **录音那一小块** —— ⛔ **两条路都配了就给两个按钮**：点哪个走哪条（⭐ 不替用户决定走哪条）。
+///
+/// ⚠️ 按钮上那两个 `data-` 是给下面那段 JS 读的：
+///    `data-route` = 往哪儿发（`listen` = 旧的 HTTP 拼装 · `talk` = 那条 realtime 会话）·
+///    `data-rest` = 录完把标签还原成什么。
+fn mic_html(ear: bool, realtime: bool) -> String {
+    let mut b = String::new();
+    if ear {
+        b.push_str(
+            "<button type=\"button\" class=\"mic\" data-route=\"listen\" data-rest=\"🎤 说一句\">🎤 说一句</button>\n",
+        );
+    }
+    if realtime {
+        b.push_str(
+            "<button type=\"button\" class=\"mic\" data-route=\"talk\" data-rest=\"🎤 说一句（realtime）\">🎤 说一句（realtime）</button>\n",
+        );
+    }
+    format!("<div class=\"microw\">{b}<span id=\"micnote\" class=\"hint\"></span></div>{MIC_JS}")
+}
+
+/// ⭐ **录音那段 JS**（这个文件里唯一一处 JS —— 两个按钮共用它）。
 ///
 /// ## ⚠️ 为什么必须有 JS
 ///
@@ -227,25 +248,37 @@ const PAGE_END: &str = "</body></html>\n";
 ///
 /// ⇒ 所以这里走第二条。🧪 那条路**闭环验过**（见 `device::wav` 和 `cmemory/03`）。
 ///
-/// ## ⚠️ 两个"我知道它不完美"的地方
+/// ## ⭐⭐ 两条路在这儿**分叉**（⛔ 不是"复制一份改了改"）
+///
+/// | | 发到 | 服务端拿它干什么 | 回来的东西 |
+/// |---|---|---|---|
+/// | **`listen`** | `/listen` | ⭐ **走大脑**（ASR → 想 → 工具/记忆/人格） | 它听到的 + 它要说的 → 页面**重新载入**（进历史） |
+/// | **`talk`** | `/talk` | ⭐ **不走大脑**（那条会话自己一套） | 它听到的 + 它要说的 + **它自己那段声音**（就地放） |
+///
+/// ⚠️ 第二条**必须重采**：那条连接只认 **16 kHz**，而浏览器的 `AudioContext` 常是 48 kHz
+///    ⇒ ⛔ 别把 48 kHz 硬灌进去（灌错了它的症状是"听成一堆乱的"，最难查）。
+/// ⭐ 所以下面有个手写重采（同 `device/examples/realtime.rs` 那份：线性插值，⛔ 不是丢样本）。
+///
+/// ## ⚠️ 三个"我知道它不完美"的地方
 ///
 /// - `createScriptProcessor` **已废弃**，但所有现役浏览器都还支持，
 ///   而且**不需要再加载一个 worklet 模块文件**。自家用够了。
 /// - 录音**上限 30 秒** —— 再长请求体就太大了（而且说话也不用那么长）。
-const MIC_HTML: &str = r#"<div class="microw">
-<button type="button" id="mic">🎤 说一句</button>
-<span id="micnote" class="hint"></span>
-</div>
-<script>
+/// - 这条路是**一次一轮**（发一次 = 一轮）。⭐ 要"边灌边收、能打断"得用持续那一组
+///   （`/talk/open` → `/feed` → `/events` → `/close`）—— ⚠️ 那个界面还没做（记在焦点页）。
+const MIC_JS: &str = r#"<script>
 (function () {
-  const btn = document.getElementById('mic'), note = document.getElementById('micnote');
+  const note = document.getElementById('micnote');
   const MAX_S = 30;
+  const btns = Array.prototype.slice.call(document.querySelectorAll('.mic'));
   if (!navigator.mediaDevices || !window.AudioContext) {
-    btn.disabled = true; note.textContent = '这个浏览器不支持录音'; return;
+    btns.forEach(b => { b.disabled = true; });
+    note.textContent = '这个浏览器不支持录音';
+    return;
   }
   let rec = null;
-  btn.onclick = async () => {
-    if (rec) { stop(); return; }
+  btns.forEach(b => { b.onclick = () => { rec ? stop() : start(b); }; });
+  async function start(b) {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({audio: true});
       const ctx = new AudioContext();
@@ -254,19 +287,19 @@ const MIC_HTML: &str = r#"<div class="microw">
       proc.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
       const src = ctx.createMediaStreamSource(stream);
       src.connect(proc); proc.connect(ctx.destination);
-      rec = {stream, ctx, proc, src, chunks, rate: ctx.sampleRate, t: Date.now()};
-      btn.textContent = '⏹ 正在听…（点一下停）';
+      rec = {stream, ctx, proc, src, chunks, rate: ctx.sampleRate, t: Date.now(), btn: b};
+      b.textContent = '⏹ 正在听…（点一下停）';
       note.textContent = '';
       rec.timer = setInterval(() => {
         const s = (Date.now() - rec.t) / 1000;
         if (s >= MAX_S) { stop(); } else { note.textContent = s.toFixed(0) + ' 秒'; }
       }, 200);
     } catch (e) { note.textContent = '⛔ 开不了麦克风：' + e.message; }
-  };
+  }
   function stop() {
     const r = rec; rec = null;
     clearInterval(r.timer);
-    btn.textContent = '🎤 说一句';
+    r.btn.textContent = r.btn.dataset.rest;
     r.proc.disconnect(); r.src.disconnect();
     r.stream.getTracks().forEach(t => t.stop());
     r.ctx.close();
@@ -278,20 +311,62 @@ const MIC_HTML: &str = r#"<div class="microw">
       const s = Math.max(-1, Math.min(1, x));
       pcm[i++] = s < 0 ? s * 0x8000 : s * 0x7fff;
     }
-    const bytes = new Uint8Array(pcm.buffer);
+    note.textContent = '在想…';
+    if (r.btn.dataset.route === 'talk') { sendTalk(pcm, r.rate); } else { sendListen(pcm, r.rate); }
+  }
+  function b64(bytes) {
     let bin = '';
     for (let j = 0; j < bytes.length; j += 0x8000) {
       bin += String.fromCharCode.apply(null, bytes.subarray(j, j + 0x8000));
     }
-    note.textContent = '在想…';
+    return encodeURIComponent(btoa(bin));
+  }
+  function sendListen(pcm, rate) {
     fetch('/listen', {
       method: 'POST',
       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: 'rate=' + r.rate + '&pcm=' + encodeURIComponent(btoa(bin))
+      body: 'rate=' + rate + '&pcm=' + b64(new Uint8Array(pcm.buffer))
     }).then(res => res.json()).then(j => {
       if (j.error) { note.textContent = '⛔ ' + j.error; return; }
       location.href = '/';
     }).catch(e => { note.textContent = '⛔ ' + e; });
+  }
+  function sendTalk(pcm, rate) {
+    // ⚠️ 那条连接只认 16 kHz ⇒ 先重采（⛔ 不是把 48 kHz 硬灌进去）
+    const p16 = rate === 16000 ? pcm : resample(pcm, rate, 16000);
+    note.textContent = '在想…（这条走 realtime 会话）';
+    fetch('/talk', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'rate=16000&pcm=' + b64(new Uint8Array(p16.buffer))
+    }).then(res => res.json()).then(j => {
+      if (j.error) { note.textContent = '⛔ ' + j.error; return; }
+      // ⭐ 它听到的 / 它要说的 —— 就地摆出来。
+      //    ⛔ 它**不进主页那条历史**：这条不经过大脑，也就没有工具/记忆/人格（如实的标注）
+      note.textContent = '👂 ' + j.heard + ' · 🤖 ' + j.reply +
+        '（⭐ 这条走 realtime：⛔ 不经过大脑 —— 没有工具/记忆/人格）';
+      const raw = atob(j.audio_wav_b64);
+      const u8 = new Uint8Array(raw.length);
+      for (let k = 0; k < raw.length; k++) { u8[k] = raw.charCodeAt(k); }
+      // ⚠️ 用 **blob** 而不是 data: URL —— 这段音频几百 KB，data URL 又长又容易踩长度限制
+      const url = URL.createObjectURL(new Blob([u8], {type: 'audio/wav'}));
+      const old = document.getElementById('rtplay');
+      if (old) { URL.revokeObjectURL(old.src); old.remove(); }
+      const a = document.createElement('audio');
+      a.id = 'rtplay'; a.controls = true; a.autoplay = true; a.src = url;
+      note.parentNode.appendChild(a);
+    }).catch(e => { note.textContent = '⛔ ' + e; });
+  }
+  // ⭐ 线性重采（⚠️ 同 `device/examples/realtime.rs` 那份：线性插值，⛔ 不是丢样本 —— 那会混叠）
+  function resample(pcm, from, to) {
+    const ratio = from / to, n = Math.floor(pcm.length / ratio), out = new Int16Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = i * ratio, a = Math.floor(p), f = p - a;
+      const s0 = pcm[a] === undefined ? 0 : pcm[a];
+      const s1 = pcm[a + 1] === undefined ? s0 : pcm[a + 1];
+      out[i] = Math.round(s0 + (s1 - s0) * f);
+    }
+    return out;
   }
 })();
 </script>
@@ -301,6 +376,8 @@ const MIC_HTML: &str = r#"<div class="microw">
 mod tests {
     use super::*;
     use crate::http::parse_request;
+    use std::sync::Arc;
+
     use brain_core::port::Value;
     use brain_device::xiaoxiaobai;
     use brain_device::{FakeBody, FakeLlm};
@@ -311,6 +388,22 @@ mod tests {
 
     fn get(path: &str) -> Request {
         parse_request(&format!("GET {path} HTTP/1.1\r\n\r\n")).unwrap()
+    }
+
+    /// ⚠️ 只为"页面上该不该出现按钮"这条判据造的一只**假耳朵**（⛔ 它不真的听什么）。
+    struct EarThatHears;
+    impl brain_core::port::Ear for EarThatHears {
+        fn hear(&self, _wav: &[u8]) -> Result<brain_core::port::Heard, String> {
+            Ok(brain_core::port::Heard { text: "听见了".to_string(), language: None, emotion: None })
+        }
+    }
+
+    /// ⭐ 配了**那条会话**的 App（⛔ 不联网）—— 用来验"页面上给不给那个按钮"。
+    fn app_with_session() -> App<FakeLlm, FakeBody> {
+        app().with_session(Arc::new(|| {
+            Ok(Box::new(brain_device::fake::FakeSession::one_turn("听见了", "我很好", 240))
+                as Box<dyn brain_core::port::Session + Send>)
+        }))
     }
 
     fn post_form(path: &str, body: &str) -> Request {
@@ -435,10 +528,30 @@ mod tests {
         assert!(!page.contains("小小白"), "⛔ 网页上还有旧名字");
     }
 
+    // ── ⭐⭐ 8.4 的判据（网页这一半）：**🎤 那条可以切到走会话**（而且两条并存）──
+
     #[test]
-    fn 没嗓子时也不给录音按钮() {
+    fn 两条都配了_就给两个按钮() {
+        let a = app_with_session().with_ear(Arc::new(EarThatHears));
+        let page = web(&a, &get("/")).body_str().to_string();
+        assert!(page.contains("data-route=\"listen\""), "⛔ 有耳朵却没给旧那条的按钮：{page}");
+        assert!(page.contains("data-route=\"talk\""), "⛔ 有会话却没给那条的按钮：{page}");
+        // ⭐ **如实标注**：那一条**不经过大脑**（这是它和旧那条最大的差别，⛔ 别让人以为它俩一样）
+        assert!(page.contains("不经过大脑"), "⛔ 页面上没说清那条不走大脑");
+    }
+
+    #[test]
+    fn 只有会话时_只给那条的按钮() {
+        let page = web(&app_with_session(), &get("/")).body_str().to_string();
+        assert!(page.contains("data-route=\"talk\""), "⛔ 有会话却没给按钮");
+        assert!(!page.contains("data-route=\"listen\""), "⛔ 没耳朵却给了旧那条的按钮");
+    }
+
+    #[test]
+    fn 两条都没配_一个按钮都不给() {
+        // ⛔ 别给一个点了报错的按钮（同播放器那条）
         let page = web(&app(), &get("/")).body_str().to_string();
-        assert!(!page.contains("id=\"mic\""), "⛔ 没耳朵却给了 🎤");
+        assert!(!page.contains("data-route="), "⛔ 两条都没配却给了 🎤：{page}");
     }
 
     #[test]

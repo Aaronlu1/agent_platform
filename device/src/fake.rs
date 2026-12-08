@@ -160,36 +160,72 @@ impl Body for FakeBody {
 ///
 /// ⚠️ 它**只吐事件**、⛔ 不留"我收到了什么"那种账 —— 因为"灌进去了没有"由**回声**证明：
 ///    这一轮的 `Heard`/`Spoken`/`Audio` **出得来**，就说明音频和循环真的走过了。
+///
+/// ⭐⭐ **它有一道"没喂过就不吐"的闸**（`fed` 那格）—— ⚠️ 这不是为了好玩：
+///    真的那条会话就是这样（**你不说话它不答**）。⛔ 少了这道闸，
+///    "一条会话能不能**连着聊**两轮"那种判据就会**假过**（脚本里的事件会自己往外冒）。
 pub struct FakeSession {
     events: VecDeque<SessionEvent>,
+    /// ⭐ 这一轮里被喂过没有（⚠️ 上一轮 `Done` 之后要**重新等喂**）
+    fed: bool,
+    /// ⚠️ `close()` 之后就没有下一轮了（同真那条：管子都收掉了）
+    open: bool,
+}
+
+/// 一轮的事件：听到 → 要说 → 一段音频 → 完。
+fn turn_events(heard: &str, spoken: &str, audio_samples: usize) -> Vec<SessionEvent> {
+    vec![
+        SessionEvent::Heard(heard.to_string()),
+        SessionEvent::Spoken(spoken.to_string()),
+        SessionEvent::Audio(vec![7; audio_samples]),
+        SessionEvent::Done,
+    ]
 }
 
 impl FakeSession {
     pub fn new(events: Vec<SessionEvent>) -> Self {
-        Self { events: events.into() }
+        Self { events: events.into(), fed: false, open: true }
     }
 
     /// ⭐ 造一条**完整的一轮**：听到 X · 说 Y · 一段音频 · 说完。
     pub fn one_turn(heard: &str, spoken: &str, audio_samples: usize) -> Self {
-        Self::new(vec![
-            SessionEvent::Heard(heard.to_string()),
-            SessionEvent::Spoken(spoken.to_string()),
-            SessionEvent::Audio(vec![7; audio_samples]),
-            SessionEvent::Done,
-        ])
+        Self::new(turn_events(heard, spoken, audio_samples))
+    }
+
+    /// ⭐⭐ 造**两轮**（同一个会话里的）—— ⚠️ 用它验的是"**第二轮也得收得到**"：
+    ///    ⛔ 收不到，就说明又写死在一问一答上了（同 `docs/实时语音-方案.md` §4 那句）。
+    pub fn two_turns(h1: &str, s1: &str, n1: usize, h2: &str, s2: &str, n2: usize) -> Self {
+        let mut ev = turn_events(h1, s1, n1);
+        ev.extend(turn_events(h2, s2, n2));
+        Self::new(ev)
     }
 }
 
 impl Session for FakeSession {
-    fn send_audio(&mut self, _pcm: &[i16]) -> Result<(), String> {
+    fn send_audio(&mut self, pcm: &[i16]) -> Result<(), String> {
+        if !self.open {
+            return Err("这条假会话已经关了".to_string());
+        }
+        if !pcm.is_empty() {
+            self.fed = true; // ⭐ 喂过才算"这一轮开始了"
+        }
         Ok(())
     }
 
     fn next_event(&mut self, _wait_ms: u64) -> Result<Option<SessionEvent>, String> {
-        Ok(self.events.pop_front())
+        // ⚠️ **没喂过就不吐**（同真那条会话：你不说话它不答）；关了更不吐
+        if !self.open || !self.fed {
+            return Ok(None);
+        }
+        let ev = self.events.pop_front();
+        if matches!(ev, Some(SessionEvent::Done)) {
+            self.fed = false; // ⭐ 一轮完了 ⇒ 等下一次喂
+        }
+        Ok(ev)
     }
 
     fn close(&mut self) -> Result<(), String> {
+        self.open = false;
         Ok(())
     }
 }

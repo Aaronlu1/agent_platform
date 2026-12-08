@@ -20,7 +20,9 @@
 # 用法：
 #   sh tools/audio.sh say "你好呀"       # 让它念一句（要大脑起着 + 有嗓子）
 #   sh tools/audio.sh rec 3              # 录 3 秒，再放回来（⭐ 验麦克风）
-#   sh tools/audio.sh talk [秒]          # ⭐ 说一句 → 听到它的回答（整条回路）
+#   sh tools/audio.sh talk [秒]          # ⭐ 说一句 → 听到它的回答（整条回路 · 走大脑）
+#   sh tools/audio.sh rtalk [秒] [轮]    # ⭐⭐ 同上，但走**那条 realtime 会话**（⛔ 不经过大脑）
+#                                        #     ⚠️ 而且**一条会话连着聊**（同一条开着不换）
 #
 # ⚠️ 要大脑起着（`make serve LIVE=1`），端口跟着 `PORT` 走（默认 8090）。
 
@@ -104,9 +106,107 @@ talk() {
     say "$reply"
 }
 
+# ⭐⭐ **第二条语音路**（那条 realtime 会话）—— ⚠️ 和上面 `talk` 的三点不一样：
+#
+# | | `talk`（旧那条） | **`rtalk`（这条）** |
+# |---|---|---|
+# | 谁在答 | ⭐ **我们的大脑**（ASR → 想 → 工具/记忆/人格 → TTS） | ⭐ **那条会话自己**（⛔ 没有工具/记忆/人格） |
+# | 声音是谁的 | 我们另外合成的（`/say`） | ⭐ **它自己给的那段**（⛔ 不用再打一次 TTS） |
+# | 会话 | ⚠️ **每一轮都是新的一条** | ⭐⭐ **一条连着开**（能连着聊、能打断） |
+#
+# ⚠️ 它走的是 `/talk/open` → `/feed` → `/events` → `/close` 那一组 ——
+#    ⛔ 不是 `/talk`（那个是"一次一轮"的便利包，压根没法连着聊）。
+# ⛔ 服务端得配了那条会话（`make serve LIVE=1` + 密钥在环境里）。
+rtalk() {
+    secs="${1:-3}"
+    turns="${2:-2}"
+
+    # ① 开一条会话，拿一个号 —— 后面每一轮都用**同一个号**
+    id=$(curl -s --max-time 30 -X POST "http://127.0.0.1:$PORT/talk/open" 2>/dev/null | \
+         python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("id",""))' 2>/dev/null)
+    case "$id" in
+        ""|*[!0-9]*) echo "⛔ 开不了那条会话（服务端配了吗？密钥在环境里吗？）"; return 2 ;;
+    esac
+    echo "⭐ 会话开着（号 $id）—— 连着说 $turns 轮，⛔ 中途不换会话"
+
+    i=1
+    while [ "$i" -le "$turns" ]; do
+        echo
+        echo "── 第 $i 轮（录 $secs 秒 —— **现在说话**）──"
+        timeout "$secs" parecord --format=s16le --rate=16000 --channels=1 /tmp/agp-rec.raw 2>/dev/null
+        n=$(wc -c < /tmp/agp-rec.raw)
+        [ "$n" -gt 0 ] || { echo "⛔ 没录到东西"; break; }
+
+        feed_pcm "$id" /tmp/agp-rec.raw || break
+        # ⭐⭐ 末尾**必须补静音** —— 服务端 VAD 靠「静音 800 ms」判"说完了"（⛔ 不补它一直等）
+        curl -s --max-time 30 -X POST "http://127.0.0.1:$PORT/talk/feed" \
+            --data-urlencode "id=$id" --data-urlencode "ms=1500" >/dev/null
+
+        collect_turn "$id" && play
+        i=$((i + 1))
+    done
+
+    curl -s --max-time 10 -X POST "http://127.0.0.1:$PORT/talk/close" --data-urlencode "id=$id" >/dev/null
+    echo "⭐ 会话关了（⛔ 没留半死的连接）"
+}
+
+# 灌一段裸 PCM：**100 ms 一块**（⚠️ 和探针里同一个节奏 —— ⛔ 别一口气灌完，那不像说话）
+feed_pcm() {
+    python3 - "$1" "$2" "$PORT" <<'PY'
+import base64, sys, urllib.parse, urllib.request
+sid, raw, port = sys.argv[1], sys.argv[2], sys.argv[3]
+data = open(raw, "rb").read()
+chunk = 3200          # 100 ms @ 16 kHz（1600 样本）
+n = 0
+for i in range(0, len(data), chunk):
+    body = urllib.parse.urlencode({"id": sid, "pcm": base64.b64encode(data[i:i + chunk]).decode()}).encode()
+    r = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%s/talk/feed" % port, data=body), timeout=30)
+    if r.status != 200:
+        sys.exit("⛔ 灌不进去：%s" % r.read().decode())
+    n += 1
+print("   灌了 %d 块（%d 字节）" % (n, len(data)))
+PY
+}
+
+# ⭐ 收**一轮**：打印它听到的/要说的，把音频攒成 wav（⭐ 它自己那段声音）—— 交给上面的 `play`
+collect_turn() {
+    python3 - "$1" "$PORT" "$WAV" <<'PY'
+import base64, json, sys, time, urllib.parse, urllib.request, wave
+sid, port, out = sys.argv[1], sys.argv[2], sys.argv[3]
+heard = spoken = ""
+pcm = bytearray()
+done = False
+t0 = time.time()
+while not done and time.time() - t0 < 40:
+    body = urllib.parse.urlencode({"id": sid, "wait_ms": "2000"}).encode()
+    r = json.loads(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%s/talk/events" % port, data=body), timeout=60).read())
+    if "error" in r:
+        sys.exit("⛔ " + r["error"])
+    for e in r.get("events", []):
+        k = e.get("kind")
+        if k == "heard":
+            heard = e["text"]
+        elif k == "spoken":
+            spoken = e["text"]
+        elif k == "audio":
+            pcm.extend(base64.b64decode(e["pcm_b64"]))
+        elif k == "done":
+            done = True
+print("   👂 它听到：%s" % heard)
+print("   🤖 它说：%s" % spoken)
+if not pcm:
+    sys.exit("⛔ 这一轮没收到音频")
+w = wave.open(out, "wb")
+w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)   # ⭐ 出来的是 24 kHz
+w.writeframes(bytes(pcm)); w.close()
+print("   （⭐ 这是**它自己**那段声音，%d 字节 ≈ %.1f s）" % (len(pcm), len(pcm) / 2 / 24000))
+PY
+}
+
 case "${1:-}" in
-    say)  shift; say "${1:-你好呀}" ;;
-    rec)  shift; rec "${1:-3}" ;;
-    talk) shift; talk "${1:-3}" ;;
-    *) echo "用法：sh tools/audio.sh say \"一句话\" | rec [秒] | talk [秒]" ;;
+    say)   shift; say "${1:-你好呀}" ;;
+    rec)   shift; rec "${1:-3}" ;;
+    talk)  shift; talk "${1:-3}" ;;
+    rtalk) shift; rtalk "${1:-3}" "${2:-2}" ;;
+    *) echo "用法：sh tools/audio.sh say \"一句话\" | rec [秒] | talk [秒] | rtalk [秒] [轮数]" ;;
 esac

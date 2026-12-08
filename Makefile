@@ -33,6 +33,7 @@ help:
 	@echo "  make live      ⚠️ 拿真 key 打一次真模型（会花钱 / 用额度）"
 	@echo "  make say T=\"…\"   ⭐ 让它念一句（宿主机扬声器，⛔ 不用点）"
 	@echo "  make talk S=3   ⭐ 说一句 → 听到它的回答（整条回路）"
+	@echo "  make rtalk S=3 N=2 ⭐⭐ 同上，但走那条 realtime 会话（⛔ 不过大脑）· 一条会话连着聊 N 轮"
 	@echo "  make rec  S=3   录几秒再放回来（验麦克风）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
@@ -123,7 +124,12 @@ rec:
 talk:
 	@sh tools/audio.sh talk $(or $(S),3)
 
-.PHONY: say rec talk
+# ⭐⭐ **第二条语音路**：走那条 realtime 会话（⛔ 不经过大脑）· ⭐ 而且**一条会话连着聊 N 轮**
+#    ⚠️ 要服务端配了那条会话（`make serve LIVE=1` + 密钥在环境里）
+rtalk:
+	@sh tools/audio.sh rtalk $(or $(S),3) $(or $(N),2)
+
+.PHONY: say rec talk rtalk
 
 fmt:
 	@cargo fmt --all

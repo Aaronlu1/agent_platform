@@ -42,7 +42,7 @@
 | 接小脑（robotd 控制面） | ⬜ 等 `radxa_platform` 的动作层 |
 | 记忆 / 知识库 / 语音 | ⬜ 见方案第 5 节的能力面 |
 
-⭐ **判据现状**：`make check` 退出 0 · **185 条测试** · 分层**四条** · **feature 八套组合** · **0 警告** · clippy 过。
+⭐ **判据现状**：`make check` 退出 0 · **238 条测试** · 分层**四条** · **feature 八套组合** · **0 警告** · clippy 过。
 ⭐ **真模型**：`make eval LIVE=1 REPEAT=3` —— 🧪 **18/18 遍全过（100%）** · 退出码 **0**（2026-12-07）。
 
 ## ⭐⭐ 评测：平台**出决策**的地方
@@ -130,7 +130,7 @@ brain-device = { path = "…", default-features = false, features = ["llm", "tts
 
 | 前端 | 在哪 | 音频 | 判据 |
 |---|---|---|---|
-| **终端** | `make chat`（本仓库） | ✅ `make talk`（[tools/audio.sh](tools/audio.sh)：WSLg 录音 + Windows 放音） | 说一句 → 听到回答 |
+| **终端** | `make chat`（本仓库） | ✅ `make talk`（走大脑）/**`make rtalk`**（走那条 realtime 会话）（[tools/audio.sh](tools/audio.sh)：WSLg 录音 + Windows 放音） | 说一句 → 听到回答 · `rtalk` 还能**一条会话连着聊 N 轮** |
 | **网页** | `make serve`（本仓库 · `web` feature） | ⚠️ 走浏览器（⚠️ 受 autoplay 政策管，要手点） | 见下面第三节 |
 | ⭐ **VSCode 插件**（壳） | ⚠️ **不在本仓库**：`D:\04_Project\05_company\04_workspace\04_Claude_Code_Workspace\robotagent` | ✅ 走**操作系统**（不受浏览器那套管） | 同下 |
 
@@ -139,7 +139,8 @@ brain-device = { path = "…", default-features = false, features = ["llm", "tts
 
 ⚠️ **壳在外面 ⇒ 三条纪律得写在**它自己那份 `CLAUDE.md` 里（本仓库的判据盖不到它）：
 1. ⛔ **壳里不许有逻辑** —— 判据：**拿掉壳，本仓库 `make check` 一个字不动**
-2. ⛔ 壳**只调界面 API**（`/api/chat` · `/listen` · `/say` · `/prompt`），⛔ 不碰 brain 内部
+2. ⛔ 壳**只调界面 API**（`/api/chat` · `/listen` · `/say` · `/prompt` · ⭐ `/talk` 和持续那一组
+   `/talk/open`·`/feed`·`/events`·`/close`），⛔ 不碰 brain 内部
 3. ⛔ 壳的 npm 工程**不进本仓库的 `make check`**（"不联网也能验"那条不能被它拖累）
 ⭐ 形状照你那个 [`remote_build`](file:///D:/04_Project/05_company/04_workspace/04_Claude_Code_Workspace/remote_build) 插件（TS + `tsc` → `dist/` + `vsce package` · activitybar 视图 · `node:child_process` 起外部进程）——
 ⛔ 只是把 `spawn(ssh, …)` 换成 **`fetch('http://127.0.0.1:8090/api/chat')`**（🧪 WSL2 的 localhost 转发**验过**：Windows 侧打得到 WSL 里的端口）。
@@ -208,6 +209,8 @@ make chat              # ⭐ 终端对话
 | `/api/chat` | JSON 进出（给脚本用）：`{"message":"…"}` → `{"reply":…,"intents":[…],"refused":[…],"rounds":…}` |
 | ⭐ `/say?t=…` | **把一句话念出来** → 返回 `audio/wav`。页面上的 `<audio>` 指着它 |
 | ⭐ `POST /listen` | **听你说**：收**裸 PCM** 的 base64 + 采样率 → 套 WAV 头 → ASR → **照常走一轮对话** |
+| ⭐ `POST /talk` | ⭐⭐ **第二条语音路**：把 **16 kHz 裸 PCM** 灌进 realtime 会话 → 回 `{heard, reply, audio_wav_b64}` · ⚠️ **一次一轮**（每次都开一条新会话）· ⛔ **不经过大脑** |
+| ⭐⭐ `/talk/open` → `/feed` → `/events` → `/close` | ⭐ **持续那一组**：**一条会话开着**、边灌边收（⭐ 能连着聊、能被打断）—— `make rtalk` 走的就是这组 · ⛔ 不经过大脑 |
 | `/health` | 一行 `ok` |
 
 ## ⭐ 语音那条路（说 / 听）

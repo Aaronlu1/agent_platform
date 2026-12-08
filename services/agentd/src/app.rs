@@ -10,7 +10,9 @@
 //!    （混进对话里既乱、又把内部结构泄给看页面的人）
 //! 3. ⛔ **用户输入拼进 HTML 前必须转义**（见 `http::html_escape`）
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use brain_core::port::{
     Body, Ear, Heard, Intent, Llm, Note, NoNotebook, Notebook, Role, Session, SessionEvent, SESSION_IN_RATE,
@@ -60,10 +62,122 @@ pub struct App<L: Llm, B: Body, N: Notebook = NoNotebook> {
     /// ⭐⭐ **那条 realtime 会话**（可选）—— ⚠️ 存的是"**怎么开一条新的**"，⛔ 不是一条会话本身：
     /// 会话是**有状态**的（一条连着一段对话），⛔ 不能几条请求共用一条。
     session: Option<Arc<SessionOpener>>,
+    /// ⭐⭐ **开着的会话们**（`/talk/open` 那一组用）—— ⚠️ 号 → 一条**正开着**的会话。
+    ///
+    /// ⛔ 它和上面 `session` 那格**不是一回事**：那格是"**怎么开**一条新的"（无状态），
+    ///    这格是"**已经开着**的那几条"（有状态）。
+    talks: Mutex<Talks>,
 }
 
 /// ⭐ **开一条会话**的那个东西 —— ⚠️ 每次通话**新开一条**（见 App 里 `session` 那格注释）。
-pub type SessionOpener = dyn Fn() -> Result<Box<dyn Session>, String> + Send + Sync;
+///
+/// ⚠️ 带 `+ Send`：会话**会被存下来**（`/talk/open` 那一组跨请求留着它），
+///    而服务是多线程的 ⇒ 存进 `App` 的东西必须能跨线程走。
+pub type SessionOpener = dyn Fn() -> Result<Box<dyn Session + Send>, String> + Send + Sync;
+
+/// ⚠️ **没配那条会话**时统一用这一句（⛔ 别各处另写一句）——
+///    这样壳子能靠这句话里的字样认出"是**这台没配**（503），⛔ 不是请求写错了（400）"。
+const NO_SESSION: &str = "这台没配那条会话（realtime）—— ⚠️ 旧的那条还在：/listen 走 HTTP 拼装";
+
+/// ⭐⭐ **一条开着的会话**（"第二条语音路"的那个抽象）—— ⚠️ 它和 [`Ear`] / [`Voice`] 不是一回事：
+///
+/// | | 形状 |
+/// |---|---|
+/// | [`Ear`] / [`Voice`]（旧那条） | **一问一答**：整段进去、整段出来 |
+/// | **本类型**（[`App::talk`] 底下那层） | ⭐ **持续双向**：管子开着，边灌边收、能连着聊、能被打断 |
+///
+/// ⭐ 为什么要有它（⛔ 不是为了好看）：壳子（网页 / 终端 / 将来的插件）要能**自己驱动**这条会话 ——
+///   灌一段、收几个事件、再灌一段…… ⛔ 而不是只能"开一条 → 灌一段 → 收一轮 → 关掉"。
+///   ⚠️ 少了它，`App` 就**写死在一问一答上**（同 `docs/实时语音-方案.md` §4 那句）。
+///
+/// ⭐ 它把三件**约定**收在自己身上（⛔ 不让每个壳子各写一遍）：
+///   ① 灌进去的必须是 [`SESSION_IN_RATE`] · ② 说完了要**补静音**（VAD 靠它断句）·
+///   ③ "收齐一轮"就是收到 [`SessionEvent::Done`] 为止。
+pub struct Talker {
+    session: Box<dyn Session + Send>,
+}
+
+impl Talker {
+    /// 灌一段**裸 PCM**（[`SESSION_IN_RATE`] · 单声道 · 16-bit）。
+    ///
+    /// ⚠️ ⛔ 别自己判"这句说完了" —— 那是**服务端 VAD** 的事（同 [`Session::send_audio`]）。
+    pub fn feed(&mut self, pcm: &[i16]) -> Result<(), String> {
+        self.session.send_audio(pcm)
+    }
+
+    /// ⭐ 灌 `ms` 毫秒**静音**。
+    ///
+    /// ⚠️ 这不是"客气一下" —— 🧪 **喂完不补静音它就一直等、什么都不回**（服务端 VAD 靠
+    ///    「静音 800 ms」判"说完了"，见 `device::ws_session` 的坑 1）。
+    pub fn hush(&mut self, ms: u64) -> Result<(), String> {
+        let n = (u64::from(SESSION_IN_RATE) * ms / 1000) as usize;
+        self.session.send_audio(&vec![0i16; n])
+    }
+
+    /// 收一个事件（最多等 `wait_ms`）。
+    ///
+    /// * `Ok(Some(ev))` —— 来了一个
+    /// * `Ok(None)` —— 这段时间没动静（⚠️ **不是错**）
+    pub fn next(&mut self, wait_ms: u64) -> Result<Option<SessionEvent>, String> {
+        self.session.next_event(wait_ms)
+    }
+
+    /// ⭐ **把这一轮收齐**（它听到的字 / 它要说的字 / 它出来的音频），到
+    /// [`SessionEvent::Done`] 或等满 `wait_ms` 为止。
+    ///
+    /// ⚠️ 超时**不算错**（它这轮可能就没说话）—— 收着什么算什么，由调用方看内容。
+    pub fn collect_turn(&mut self, wait_ms: u64) -> Result<Talk, String> {
+        let mut out = Talk::default();
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while Instant::now() < deadline {
+            match self.next(1200)? {
+                Some(SessionEvent::Heard(t)) => out.heard = t,
+                Some(SessionEvent::Spoken(t)) => out.reply = t,
+                Some(SessionEvent::Audio(a)) => out.audio.extend_from_slice(&a),
+                Some(SessionEvent::Done) => break,
+                None => continue, // ⚠️ 这段时间没动静 —— 不是错
+            }
+        }
+        Ok(out)
+    }
+
+    /// 挂断（⛔ 别留半死的连接 / 子进程）。
+    pub fn hang_up(&mut self) -> Result<(), String> {
+        self.session.close()
+    }
+}
+
+/// ⭐ **已经开着的**那些会话 + 各自"最后一次被用到"是什么时候。
+#[derive(Default)]
+struct Talks {
+    open: HashMap<u64, Live>,
+    /// 号从 1 往上发（⚠️ 0 留给"没拿到号"）
+    next_id: u64,
+}
+
+struct Live {
+    talker: Talker,
+    /// ⭐ 判"闲着太久了"要用（见 [`Talks::sweep`]）
+    last: Instant,
+}
+
+/// ⚠️ 闲着超过这么久就**收掉** —— 它背后是**一条长连接 + 一个 `openssl` 子进程**，
+///    ⛔ 不收就一直挂着（"半死不活的连接"正是这条路最难查的失败模式 —— 方案 §5 那条）。
+const IDLE_LIMIT: Duration = Duration::from_secs(120);
+
+impl Talks {
+    /// ⭐ 把闲着太久的收干净 —— ⚠️ 顺手做（每次有 `/talk/*` 请求进来就扫一遍），⛔ 不另起线程。
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        let stale: Vec<u64> =
+            self.open.iter().filter(|(_, l)| now.duration_since(l.last) > IDLE_LIMIT).map(|(id, _)| *id).collect();
+        for id in stale {
+            if let Some(mut l) = self.open.remove(&id) {
+                let _ = l.talker.hang_up();
+            }
+        }
+    }
+}
 
 impl<L: Llm, B: Body> App<L, B, NoNotebook> {
     /// ⭐ **记不了事**的那个（演示 / 判据用）。
@@ -216,10 +330,20 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         Ok(st.brain.notebook().stats())
     }
 
-    /// ⭐ **听一段 PCM**（⛔ 不涉及怎么呈现）→ `(听到了什么, 这一轮报告)`。
+    /// ⭐⭐ **开一条会话**（持续双向那条）—— ⭐ 这就是 [`App::talk`]（一问一答那个便利包）**底下**那层。
     ///
-    /// ⚠️ 收的是**裸 PCM**（不是 wav）—— 头是**这儿**套的。为什么见 [`crate::web::MIC_HTML`]。
+    /// ⚠️ 壳子拿到它之后**自己驱动**：`feed` → `next` / `collect_turn` → 再 `feed` ……
+    ///    ⇒ 只有这样"**连着聊、能打断**"才有可能（⛔ 见 [`Talker`] 那段：少了它 `App` 就写死在一问一答上）。
+    pub fn open_session(&self) -> Result<Talker, String> {
+        let open = self.session.as_ref().ok_or(NO_SESSION)?;
+        Ok(Talker { session: open()? })
+    }
+
     /// ⭐⭐ **走 realtime 那条路**：灌一段音频，把它的回答收齐（文字 + 音频）。
+    ///
+    /// ⭐ 它是 [`App::open_session`] 的**便利包**（开一条 → 灌一段 → 收一轮 → 挂断）——
+    ///    ⚠️ 所以每次调用**都是一条新会话**：⛔ 不带上下文、⛔ 也不记得上一轮。
+    ///    ⭐ 要"连着聊"就用 [`Talker`]（那条会话一直开着）。
     ///
     /// # ⚠️⚠️ 这条路**⛔ 不经过 `Brain`**
     ///
@@ -242,39 +366,24 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
         if pcm.is_empty() {
             return Err("没听到任何音频".to_string());
         }
-        let open = self.session.as_ref().ok_or(
-            "这台没配那条会话（realtime）—— ⚠️ 旧的那条还在：/listen 走 HTTP 拼装",
-        )?;
-        let mut session = open()?;
+        let mut t = self.open_session()?;
 
         // 灌音频：100 ms 一块（⭐ 保持"比实时快一点"的节奏 —— 🧪 探针里就是这么灌的）
         let chunk = SESSION_IN_RATE as usize / 10;
         for c in pcm.chunks(chunk) {
-            session.send_audio(c)?;
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            t.feed(c)?;
+            std::thread::sleep(Duration::from_millis(40));
         }
-        // ⭐⭐ **末尾必须补静音** —— 服务端 VAD 靠"静音 800 ms"判"说完了"
-        //    （🧪 不补的话它**一直等、什么都不回** —— 见 device::ws_session 的坑 1）
-        let silence = vec![0i16; (SESSION_IN_RATE as usize * 3) / 2];
-        for c in silence.chunks(chunk) {
-            session.send_audio(c)?;
-        }
-
-        let mut out = Talk::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
-            match session.next_event(1200)? {
-                Some(SessionEvent::Heard(t)) => out.heard = t,
-                Some(SessionEvent::Spoken(t)) => out.reply = t,
-                Some(SessionEvent::Audio(a)) => out.audio.extend_from_slice(&a),
-                Some(SessionEvent::Done) => break,
-                None => continue, // ⚠️ 这段时间没动静 —— 不是错
-            }
-        }
-        let _ = session.close();
+        // ⭐⭐ 末尾必须补静音（VAD 靠它断句 —— 见 [`Talker::hush`]）
+        t.hush(1500)?;
+        let out = t.collect_turn(30_000)?;
+        let _ = t.hang_up();
         Ok(out)
     }
 
+    /// ⭐ **听一段 PCM**（⛔ 不涉及怎么呈现）→ `(听到了什么, 这一轮报告)`。
+    ///
+    /// ⚠️ 收的是**裸 PCM**（不是 wav）—— 头是**这儿**套的。为什么见 [`crate::web::MIC_HTML`]。
     pub fn listen(&self, pcm: &[u8], rate: u32) -> Result<(Heard, TurnReport), String> {
         // ⭐ **先查参数，再看端点有没有配。**
         //
@@ -363,6 +472,12 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
             ("POST", "/listen") => self.listen_http(req),
             // ⭐ **realtime 那条**（和 /listen 并存 —— 想走哪条由调用方挑）
             ("POST", "/talk") => self.talk_http(req),
+            // ⭐⭐ **realtime 那组的持续面**（开一条 → 灌 → 收 → 关）——
+            //    ⚠️ `/talk` 是一次一轮的便利包，这四个才是"边灌边收、能连着聊"那条
+            ("POST", "/talk/open") => self.talk_open(),
+            ("POST", "/talk/feed") => self.talk_feed(req),
+            ("POST", "/talk/events") => self.talk_events(req),
+            ("POST", "/talk/close") => self.talk_close(req),
             ("GET", _) | ("POST", _) => Response::not_found(),
             _ => Response::text(405, "只支持 GET 和 POST\n"),
         }
@@ -422,6 +537,163 @@ impl<L: Llm, B: Body, N: Notebook> App<L, B, N> {
                     ("rate".to_string(), Json::num(f64::from(SESSION_OUT_RATE))),
                 ])),
             ),
+        }
+    }
+
+    // ────────── ⭐⭐ 持续那一组：`/talk/open` · `/feed` · `/events` · `/close` ──────────
+    //
+    // ⚠️ 为什么除了 `/talk`（一次一轮）还要这一组：⭐ 第二条语音路的**意义**就是"边灌边收、能打断"，
+    //    而那要求壳子**拿着同一条会话**跨好几次请求。⛔ "一次一轮"做不到这件事。
+    //    ⭐ 反过来 `/talk` 就是这一组的**便利包**（见 `App::talk`）—— 两边说的是同一件事。
+
+    /// ⭐ 开一条**持续的**会话，发一个**号**（后面几次请求都拿这个号认它）。
+    ///
+    /// ⚠️ 号是**进程内**的（服务一重启就没了）—— 壳子⛔ 别把它当持久凭据存起来。
+    fn talk_open(&self) -> Response {
+        if !self.has_session() {
+            return Response::json(503, json_err(NO_SESSION));
+        }
+        // ⚠️ **先开会话、再上表** —— 开会话要握手（🧪 ~100 ms，见方案 §3），⛔ 别攥着锁去开
+        let talker = match self.open_session() {
+            Ok(t) => t,
+            Err(why) => return Response::json(503, json_err(&why)),
+        };
+        let id = {
+            let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
+            talks.sweep();
+            talks.next_id += 1;
+            let id = talks.next_id;
+            talks.open.insert(id, Live { talker, last: Instant::now() });
+            id
+        };
+        Response::json(200, json::write(&Json::obj(vec![("id", Json::num(id as f64))])))
+    }
+
+    /// ⭐ 往某条会话里**灌**东西：给 `pcm`（base64 的裸 PCM）**或者**给 `ms`（灌这么多毫秒**静音**）。
+    fn talk_feed(&self, req: &Request) -> Response {
+        let Some(id) = form_u64(&req.body, "id") else {
+            return Response::json(400, json_err("缺少 id（那是 /talk/open 发给你的号）"));
+        };
+        let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
+        talks.sweep();
+        let Some(live) = talks.open.get_mut(&id) else {
+            return Response::json(404, json_err("这个号没有开着的会话（⚠️ 关了 · 或者闲着太久被收了）"));
+        };
+        live.last = Instant::now();
+
+        // ⭐ 静音那一路 —— "我说完了"要靠它（见 [`Talker::hush`]）
+        if let Some(ms) = form_u64(&req.body, "ms") {
+            // ⚠️ 给个上限：⛔ 别让一个请求要几百秒的静音（那是一次几百 KB 的分配）
+            if ms > 10_000 {
+                return Response::json(400, json_err("ms 太大（最多 10000）"));
+            }
+            return match live.talker.hush(ms) {
+                Ok(()) => Response::json(200, json::write(&Json::obj(vec![("ok", Json::Bool(true))]))),
+                // ⚠️ 502：这是**那条连接**的问题（⛔ 不是请求写错了 —— 那是 400）
+                Err(why) => Response::json(502, json_err(&why)),
+            };
+        }
+        let Some(b64) = form_get(&req.body, "pcm") else {
+            return Response::json(400, json_err("要么给 pcm（base64 的裸 PCM），要么给 ms（静音）"));
+        };
+        let bytes = match brain_device::b64::decode(&b64) {
+            Ok(v) => v,
+            Err(why) => return Response::json(400, json_err(&format!("pcm 不是合法 base64：{why}"))),
+        };
+        if bytes.len() % 2 != 0 {
+            return Response::json(400, json_err("pcm 长度不对（要是偶数个字节）"));
+        }
+        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+        match live.talker.feed(&samples) {
+            Ok(()) => Response::json(
+                200,
+                json::write(&Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("samples", Json::num(samples.len() as f64)),
+                ])),
+            ),
+            Err(why) => Response::json(502, json_err(&why)),
+        }
+    }
+
+    /// ⭐ 把**已经来的、以及等得到的**事件收出来（最多等 `wait_ms`：默认 1200 · 上限 3000）。
+    ///
+    /// ⚠️ 音频只能走 base64（⛔ 不是"顺手"—— JSON 装不了裸字节）。
+    /// ⭐ 壳子的用法：**灌 → 收（收到 `done` 或等满）→ 该说的说、该放的放 → 再灌**。
+    fn talk_events(&self, req: &Request) -> Response {
+        let Some(id) = form_u64(&req.body, "id") else {
+            return Response::json(400, json_err("缺少 id"));
+        };
+        let wait_ms = form_u64(&req.body, "wait_ms").unwrap_or(1200).min(3000);
+
+        // ⚠️ **先把这条挪出表**，用完再放回去 —— ⛔ 别攥着整张表的锁去等事件（那会把**别的**会话也卡住）。
+        //    代价：同一个号**同时只能有一个请求在收**（另一个会拿到 404）。
+        //    ⭐ 一个壳子一条会话，够用；⛔ 不值得为并发去把这件事搞复杂。
+        let live = {
+            let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
+            talks.sweep();
+            talks.open.remove(&id)
+        };
+        let Some(mut live) = live else {
+            return Response::json(
+                404,
+                json_err("这个号现在拿不到会话（⚠️ 关了 · 被收了 · 或者另一个请求正拿着它）"),
+            );
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut evs: Vec<Json> = Vec::new();
+        let mut turn_done = false;
+        while Instant::now() < deadline {
+            // ⭐ 一次最多等 300 ms —— ⛔ 别把整个窗口都花在等第一个事件上（这一轮里的事件是**连着来**的）
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(300) as u64;
+            match live.talker.next(left) {
+                Ok(Some(SessionEvent::Heard(t))) => evs.push(kind_text("heard", t)),
+                Ok(Some(SessionEvent::Spoken(t))) => evs.push(kind_text("spoken", t)),
+                Ok(Some(SessionEvent::Audio(a))) => {
+                    let bytes: Vec<u8> = a.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    evs.push(Json::Obj(vec![
+                        ("kind".to_string(), Json::str("audio")),
+                        ("samples".to_string(), Json::num(a.len() as f64)),
+                        ("pcm_b64".to_string(), Json::str(brain_device::b64::encode(&bytes))),
+                    ]));
+                }
+                Ok(Some(SessionEvent::Done)) => {
+                    evs.push(Json::Obj(vec![("kind".to_string(), Json::str("done"))]));
+                    turn_done = true;
+                    break;
+                }
+                Ok(None) => {} // ⚠️ 这 300 ms 里没动静 —— 接着等剩下的
+                // ⚠️ 管子坏了 ⇒ **把这条收掉**（`live` 就地丢掉，它的 `Drop` 会把子进程杀干净），并如实说
+                Err(why) => return Response::json(502, json_err(&format!("那条会话出问题了（已经收掉）：{why}"))),
+            }
+        }
+
+        // ⭐ 放回表里（**完了也放回** —— 一条会话是能连着聊的，⛔ 别在一轮完了就把它扔了）
+        live.last = Instant::now();
+        self.talks.lock().unwrap_or_else(|e| e.into_inner()).open.insert(id, live);
+        Response::json(
+            200,
+            json::write(&Json::Obj(vec![
+                ("events".to_string(), Json::Arr(evs)),
+                ("done".to_string(), Json::Bool(turn_done)),
+            ])),
+        )
+    }
+
+    /// ⭐ 挂断 + 把号收掉（⛔ 别让那条长连接一直挂着 —— 方案 §5 那条"半死不活的连接"）。
+    fn talk_close(&self, req: &Request) -> Response {
+        let Some(id) = form_u64(&req.body, "id") else {
+            return Response::json(400, json_err("缺少 id"));
+        };
+        let mut talks = self.talks.lock().unwrap_or_else(|e| e.into_inner());
+        talks.sweep();
+        match talks.open.remove(&id) {
+            Some(mut live) => {
+                let _ = live.talker.hang_up();
+                Response::json(200, json::write(&Json::obj(vec![("ok", Json::Bool(true))])))
+            }
+            None => Response::json(404, json_err("这个号没有开着的会话")),
         }
     }
 
@@ -530,6 +802,16 @@ impl Talk {
     }
 }
 
+/// ⭐ 事件 → JSON（`{"kind":"heard","text":"…"}`）—— ⚠️ 只有 "听到的/要说的" 这两种带文本
+fn kind_text(kind: &str, text: String) -> Json {
+    Json::Obj(vec![("kind".to_string(), Json::str(kind)), ("text".to_string(), Json::str(text))])
+}
+
+/// 表单里的一个非负整数（⚠️ 读不出来就当**没有** —— ⛔ 不猜一个默认值出来）
+fn form_u64(body: &str, key: &str) -> Option<u64> {
+    form_get(body, key).and_then(|v| v.trim().parse::<u64>().ok())
+}
+
 fn opt_str(v: Option<String>) -> Json {
     match v {
         Some(s) => Json::str(s),
@@ -548,7 +830,15 @@ fn build_app<L: Llm, B: Body, N: Notebook>(
     // ⭐ **提示词和工具表一起拿** —— 用的就是同一份开关，⛔ 不可能对不上
     let b = briefing(&persona, &body.state(), &catalog, persona.can_move, &[]);
     let brain = Brain::new(llm, body, b.system, b.tools).with_notebook(notebook);
-    App { persona, catalog, state: Mutex::new(State { brain, last: None }), voice: None, ear: None, session: None }
+    App {
+        persona,
+        catalog,
+        state: Mutex::new(State { brain, last: None }),
+        voice: None,
+        ear: None,
+        session: None,
+        talks: Mutex::new(Talks::default()),
+    }
 }
 
 /// 把意图说成人话 —— ⛔ 意图是给机器的，页面上要说人话。
@@ -603,11 +893,147 @@ mod tests {
         )
         .with_session(Arc::new(|| {
             Ok(Box::new(brain_device::fake::FakeSession::one_turn("你好呀", "我很好，谢谢你", 2400))
-                as Box<dyn Session>)
+                as Box<dyn Session + Send>)
         }))
     }
 
-    // ── ⭐⭐ 8.3 的判据：那条 realtime 会话接进来了（而且**和旧那条并存**）──
+    /// ⭐ 配了**两轮脚本**的假会话 —— 用来验"一条会话能不能**连着聊**"。
+    fn app_with_two_turns() -> App<FakeLlm, FakeBody> {
+        App::without_notebook(
+            xiaoxiaobai_persona(),
+            FakeLlm::say("（这条路不走假大脑）"),
+            FakeBody::new(),
+            xiaoxiaobai(),
+        )
+        .with_session(Arc::new(|| {
+            Ok(Box::new(brain_device::fake::FakeSession::two_turns(
+                "第一句",
+                "第一轮的回答",
+                2400,
+                "第二句",
+                "第二轮的回答",
+                1600,
+            )) as Box<dyn Session + Send>)
+        }))
+    }
+
+    // ── ⭐⭐ 8.4 的判据：**第二条语音路**的抽象（持续双向）+ 持续那一组接口 ──
+
+    #[test]
+    fn 一条会话能连着聊两轮() {
+        let a = app_with_two_turns();
+        let mut t = a.open_session().expect("该开得起来");
+
+        // ── 第一轮：灌 → 收 ──
+        t.feed(&[0i16; 1600]).unwrap();
+        t.hush(1500).unwrap();
+        let t1 = t.collect_turn(5000).unwrap();
+        assert_eq!(t1.heard, "第一句");
+        assert_eq!(t1.reply, "第一轮的回答");
+        assert_eq!(t1.audio.len(), 2400);
+
+        // ── ⭐⭐ 第二轮：**同一条会话**再灌一次 → 还得收得到 ──
+        //     ⛔ 要是"开一条、收一轮就完"（= 写死在一问一答上），这里**什么都收不到**
+        t.feed(&[0i16; 1600]).unwrap();
+        t.hush(1500).unwrap();
+        let t2 = t.collect_turn(5000).unwrap();
+        assert_eq!(t2.heard, "第二句", "⛔ 第二轮没出东西 ⇒ 又写死在一问一答上了");
+        assert_eq!(t2.reply, "第二轮的回答");
+        assert_eq!(t2.audio.len(), 1600);
+        t.hang_up().unwrap();
+    }
+
+    #[test]
+    fn 一次性的那个_每次都是新会话() {
+        // ⚠️ 这条钉的是**分工**：`/talk`（一次一轮）是便利包，⛔ 它**不接着上一轮**。
+        //    证据：它每次都开一条新的假会话 ⇒ 拿到的永远是**脚本第一轮**那些内容
+        let a = app_with_two_turns();
+        let a1 = a.talk(&[0i16; 1600], SESSION_IN_RATE).unwrap();
+        assert_eq!(a1.heard, "第一句");
+        let a2 = a.talk(&[0i16; 1600], SESSION_IN_RATE).unwrap();
+        assert_eq!(a2.heard, "第一句", "⛔ 便利包不该记得上一轮（要连着聊得用 Talker）");
+    }
+
+    #[test]
+    fn 没喂过就不吐_假会话这道闸也钉住了() {
+        // ⚠️ 这条不是测假会话本身 —— 它钉的是"上面那条判据⛔ 不许假过"：
+        //    脚本里明明写着两轮事件，但**一次都没喂** ⇒ 一个事件都不该出来
+        let a = app_with_two_turns();
+        let mut t = a.open_session().unwrap();
+        let empty = t.collect_turn(1000).unwrap();
+        assert!(empty.heard.is_empty() && empty.reply.is_empty() && empty.audio.is_empty(), "⛔ 没喂就不该吐东西出来");
+    }
+
+    #[test]
+    fn 持续那一组_开灌收听关_四步都在() {
+        let a = app_with_two_turns();
+
+        // ① 开 —— 该发一个号
+        let res = a.handle(&req_form("/talk/open", ""));
+        assert_eq!(res.status, 200, "{}", res.body_str());
+        let v = json::parse(&res.body_str()).unwrap();
+        let id = v.get("id").and_then(Json::as_f64).expect("该发一个号") as u64;
+
+        // ② 灌：一段音频 + 一段静音（"我说完了"靠后者）
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&pcm={}", url_encode_pcm(&[0i16; 1600])))).status, 200);
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&ms=1500"))).status, 200);
+
+        // ③ 收 —— 四种事件里该来的都得来
+        let res = a.handle(&req_form("/talk/events", &format!("id={id}&wait_ms=2000")));
+        assert_eq!(res.status, 200, "{}", res.body_str());
+        let v = json::parse(&res.body_str()).unwrap();
+        let kinds = kinds_of(&v);
+        assert!(kinds.iter().any(|k| k == "heard"), "⛔ 听到的没回来：{kinds:?}");
+        assert!(kinds.iter().any(|k| k == "spoken"), "⛔ 要说的没回来：{kinds:?}");
+        assert!(kinds.iter().any(|k| k == "audio"), "⛔ 音频没回来：{kinds:?}");
+        assert!(v.get("done").and_then(Json::as_bool).unwrap_or(false), "⛔ 这一轮没收完：{}", res.body_str());
+
+        // ⭐⭐ ④ **同一个号再来一轮** —— 这才叫"持续"
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&pcm={}", url_encode_pcm(&[0i16; 1600])))).status, 200);
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&ms=1500"))).status, 200);
+        let res = a.handle(&req_form("/talk/events", &format!("id={id}&wait_ms=2000")));
+        let v = json::parse(&res.body_str()).unwrap();
+        assert!(kinds_of(&v).iter().any(|k| k == "heard"), "⛔ 第二轮没出东西（一次一轮那种在这儿就断了）");
+
+        // ⑤ 关 —— 再关一次该是 404（号没了）
+        assert_eq!(a.handle(&req_form("/talk/close", &format!("id={id}"))).status, 200);
+        assert_eq!(a.handle(&req_form("/talk/close", &format!("id={id}"))).status, 404);
+    }
+
+    #[test]
+    fn 持续那一组_没配会话时也不给开() {
+        let a = app();
+        assert_eq!(a.handle(&req_form("/talk/open", "")).status, 503, "⭐ 部署没配 = 503，⛔ 不是 400");
+        // ⚠️ 没配的时候那个号根本不可能存在 ⇒ feed/events/close 都是 404
+        for p in ["/talk/feed", "/talk/events", "/talk/close"] {
+            assert_eq!(a.handle(&req_form(p, "id=1&ms=100")).status, 404, "{p}");
+        }
+    }
+
+    #[test]
+    fn 持续那一组的坏请求_该400的都400() {
+        let a = app_with_two_turns();
+        let id = {
+            let res = a.handle(&req_form("/talk/open", ""));
+            json::parse(&res.body_str()).unwrap().get("id").and_then(Json::as_f64).unwrap() as u64
+        };
+        // 缺 id
+        assert_eq!(a.handle(&req_form("/talk/feed", "pcm=")).status, 400);
+        // 既没 pcm 也没 ms
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}"))).status, 400);
+        // 静音要得太多（⛔ 别让一个请求要几百秒的静音）
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&ms=999999"))).status, 400);
+        // pcm 不是合法 base64
+        assert_eq!(a.handle(&req_form("/talk/feed", &format!("id={id}&pcm=不是 base64"))).status, 400);
+    }
+
+    /// 从 `/talk/events` 的响应里把事件的种类抠出来（`["heard","spoken","audio","done"]`）
+    fn kinds_of(v: &Json) -> Vec<String> {
+        v.get("events")
+            .and_then(Json::as_arr)
+            .map(|a| a.iter().filter_map(|e| e.get("kind").and_then(Json::as_str).map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
 
     #[test]
     fn 走会话那条_能收到它说的和音频() {
