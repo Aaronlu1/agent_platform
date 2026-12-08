@@ -90,9 +90,11 @@ pub fn page<L: Llm, B: Body, N: Notebook>(app: &App<L, B, N>, flash: Option<(boo
     let history = app.transcript();
     let start = history.len().saturating_sub(SHOW_LAST);
     for (role, text) in &history[start..] {
+        // ⚠️ ⛔ **不写死「小小白」** —— 名字从**人格**取（换了身体它会改名）。
+        //    🧪 同一类毛病在终端那边也有一处（已修）：一个场景 = 一份人格 + 一份目录。
         let (who, class) = match role {
             Role::User => ("你", "me"),
-            _ => ("小小白", "bot"),
+            _ => (app.name(), "bot"),
         };
         // ⭐ 能念出来的，气泡里放个播放器。
         //    ⛔ **没有一行 JS** —— `<audio controls>` 就是浏览器原生的按钮。
@@ -105,7 +107,8 @@ pub fn page<L: Llm, B: Body, N: Notebook>(app: &App<L, B, N>, flash: Option<(boo
             String::new()
         };
         log.push_str(&format!(
-            "<div class=\"m {class}\"><span class=\"who\">{who}</span>{}{audio}</div>",
+            "<div class=\"m {class}\"><span class=\"who\">{}</span>{}{audio}</div>",
+            html_escape(who),
             html_escape(text)
         ));
     }
@@ -146,9 +149,14 @@ pub fn page<L: Llm, B: Body, N: Notebook>(app: &App<L, B, N>, flash: Option<(boo
     // ⛔ 没配耳朵时**不给录音按钮** —— 不给一个点了报错的按钮（同播放器那条）
     let mic = if app.has_ear() { MIC_HTML } else { "" };
 
+    // ⭐ 名字**逃逸过**再进 HTML —— ⚠️ 它现在是**场景给的数据**了（原来是个写死的字面量，
+    //    所以没逃逸也没事；一旦变成变量，这条就是"用户输入拼进 HTML"那条规矩的同类）。
+    // ⚠️ 用 `replace` 而**不是** `format!`：模板里满是 CSS 的 `{}`，走 format! 会被当占位符解析。
+    let head = PAGE_HEAD.replace("{{NAME}}", &html_escape(app.name()));
+
     Response::html(
         200,
-        format!("{PAGE_HEAD}{log}{PAGE_AFTER_LOG}{flash_html}{did}{learn}{PAGE_FORM}{mic}{PAGE_END}"),
+        format!("{head}{log}{PAGE_AFTER_LOG}{flash_html}{did}{learn}{PAGE_FORM}{mic}{PAGE_END}"),
     )
 }
 
@@ -157,7 +165,7 @@ pub fn page<L: Llm, B: Body, N: Notebook>(app: &App<L, B, N>, flash: Option<(boo
 const PAGE_HEAD: &str = r#"<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>小小白 · 大脑</title>
+<title>{{NAME}} · 大脑</title>
 <style>
 :root{color-scheme:dark}
 body{margin:0;padding:1rem;background:#0f1115;color:#e6e6e6;
@@ -189,7 +197,7 @@ button{padding:.6rem 1rem;border-radius:.5rem;border:0;background:#3b6ef0;color:
 .learn button{align-self:flex-start}
 .hint{color:#6f7787;font-size:.78rem;margin:.35rem 0 0}
 </style></head><body>
-<h1>小小白</h1>
+<h1>{{NAME}}</h1>
 <p class="meta">说一句，它会想、然后（能的话）动。 · <a href="/prompt">看它看到的提示词</a></p>
 <div class="log">"#;
 
@@ -408,6 +416,23 @@ mod tests {
         assert!(!page.contains("<audio"), "没嗓子却给了播放器");
         // ⚠️ `preload="none"` —— 合成**要花钱**，不该一打开页面就全念一遍
         assert!(!page.contains("preload=\"none\""), "没嗓子时不该有 audio 标签");
+    }
+
+    #[test]
+    fn 换一个身体_网页上的名字也跟着换() {
+        // 🧪 2026-12-08 用户实测发现的：`make chat SCENARIO=microduck` 它自称"小鸭子"，
+        //    而**网页那一半还挂着写死的「小小白」**（title / h1 / 发言人标签 三处）。
+        //    ⭐ 名字是场景给的（`App::name()`）⇒ 三处都得跟着换，⛔ 一个都不许写死。
+        let a = App::without_notebook(
+            brain_device::microduck_persona(),
+            FakeLlm::say("你好呀，我是小鸭子。"),
+            FakeBody::new(),
+            brain_device::microduck(),
+        );
+        let res = web(&a, &post_form("/chat", "message=%E4%BD%A0%E5%A5%BD"));
+        let page = res.body_str();
+        assert!(page.contains("小鸭子"), "网页上没跟着改名：{page}");
+        assert!(!page.contains("小小白"), "⛔ 网页上还有旧名字");
     }
 
     #[test]
