@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 
-use brain_core::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Role, ToolCall, ToolSpec, Value};
+use brain_core::port::{Body, BodyState, Intent, Llm, LlmOutcome, Msg, Role, Session, SessionEvent, ToolCall, ToolSpec, Value};
 
 // ─────────────────────────── 假大脑 ───────────────────────────
 
@@ -144,6 +144,52 @@ impl Body for FakeBody {
             }
         }
         self.intents.push(intent.clone());
+        Ok(())
+    }
+}
+
+
+// ─────────────────────── ⭐ 假会话（realtime 那条的替身）───────────────────────
+//
+// ⚠️ 它替的是 [`brain_core::port::Session`]（那条**持续双向**的语音会话）——
+//    和 `FakeLlm`/`FakeBody` 一样的道理：**脚本里写死的**东西，⛔ 不自己编、⛔ 不联网。
+//
+// ⭐ 为什么要它：`App` 那层要能**脱机**验"换了那条路之后行为对不对"。
+
+/// ⭐ **假的会话** —— 事件序列是**你脚本里写好的**，它按顺序吐出来。
+///
+/// ⚠️ 它**只吐事件**、⛔ 不留"我收到了什么"那种账 —— 因为"灌进去了没有"由**回声**证明：
+///    这一轮的 `Heard`/`Spoken`/`Audio` **出得来**，就说明音频和循环真的走过了。
+pub struct FakeSession {
+    events: VecDeque<SessionEvent>,
+}
+
+impl FakeSession {
+    pub fn new(events: Vec<SessionEvent>) -> Self {
+        Self { events: events.into() }
+    }
+
+    /// ⭐ 造一条**完整的一轮**：听到 X · 说 Y · 一段音频 · 说完。
+    pub fn one_turn(heard: &str, spoken: &str, audio_samples: usize) -> Self {
+        Self::new(vec![
+            SessionEvent::Heard(heard.to_string()),
+            SessionEvent::Spoken(spoken.to_string()),
+            SessionEvent::Audio(vec![7; audio_samples]),
+            SessionEvent::Done,
+        ])
+    }
+}
+
+impl Session for FakeSession {
+    fn send_audio(&mut self, _pcm: &[i16]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn next_event(&mut self, _wait_ms: u64) -> Result<Option<SessionEvent>, String> {
+        Ok(self.events.pop_front())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
         Ok(())
     }
 }

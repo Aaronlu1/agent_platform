@@ -239,6 +239,27 @@ fn run() -> i32 {
                         app
                     }
                 };
+
+                // ⭐⭐ **那条 realtime 会话**（甲那条路）—— 同一条命：起不来就**只是这条没有**，
+                //    ⛔ 不影响旧的 HTTP 拼装那条（⭐ 两条并存，想走哪条由调用方挑）。
+                //
+                // ⚠️ 存的是"**怎么开一条新的**"（会话有状态，⛔ 不能几条请求共用一条）。
+                let app = match brain_device::SessionConfig::from_env() {
+                    Ok(cfg) => {
+                        println!("⭐ 会话（realtime）：{} —— `POST /talk` 走那条（⛔ 不经过 Brain）", cfg.path);
+                        app.with_session(Arc::new(move || {
+                            brain_device::WsSession::open(&cfg).map(|s| Box::new(s) as Box<dyn brain_core::port::Session>)
+                        }))
+                    }
+                    Err(why) => {
+                        eprintln!("⚠️ 起不了那条会话：{why}");
+                        eprintln!("   （`POST /talk` 会明确说没配；旧的 /listen 那条照常）");
+                        app
+                    }
+                };
+                if app.has_session() {
+                    println!("   （⭐ 两条路并存：/talk 走 realtime · /listen 走 HTTP 拼装）");
+                }
                 println!();
                 run_app(Arc::new(app), mode)
             }
