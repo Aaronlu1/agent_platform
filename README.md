@@ -156,7 +156,7 @@ brain-device = { path = "…", default-features = false, features = ["llm", "tts
 | 前端 | 在哪 | 音频 | 判据 |
 |---|---|---|---|
 | **终端** | `make chat`（本仓库） | ✅ `make talk`（走大脑）/**`make rtalk`**（走那条 realtime 会话）（[tools/audio.sh](tools/audio.sh)：WSLg 录音 + Windows 放音） | 说一句 → 听到回答 · `rtalk` 还能**一条会话连着聊 N 轮** |
-| **网页** | `make serve`（本仓库 · `web` feature） | ⚠️ 走浏览器（⚠️ 受 autoplay 政策管，要手点）· ⭐ **三个控件**：`🎤`（走大脑）· `🎤`（realtime · 一次一轮）· **`🔴 连着聊`**（realtime · 边灌边收、插话能打断） | 见下面第三节 |
+| **网页** | `make serve`（本仓库 · `web` feature） | ⚠️ 走浏览器（⚠️ 受 autoplay 政策管，要手点）· ⭐ **两个控件**：`🎤 说一句`（走大脑）· **`🔴 连着聊`**（realtime · 边灌边收、插话能打断） | 见下面第三节 |
 | ⭐ **VSCode 插件**（壳） | ⚠️ **不在本仓库**：`D:\04_Project\05_company\04_workspace\04_Claude_Code_Workspace\robotagent` | ✅ 会走**操作系统**（不受浏览器那套管） | ⏸️ **暂不做**（⭐ 2026-12-08 评估：见下） |
 
 ### ⏸️ 第三个壳（VSCode 插件）**暂不做** —— 评估（2026-12-08）

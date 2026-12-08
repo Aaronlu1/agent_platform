@@ -221,22 +221,17 @@ const PAGE_END: &str = "</body></html>\n";
 /// | 控件 | 形状 | 走哪条 |
 /// |---|---|---|
 /// | `🎤 说一句` | 按一下说一句 | `/listen` —— ⭐ **走大脑**（工具/记忆/人格都在） |
-/// | `🎤 说一句（realtime）` | 按一下说一句 | `/talk` —— ⛔ 不经过大脑 |
 /// | ⭐⭐ `🔴 连着聊（realtime）` | **开一次、一直聊** | `/talk/open`+`/feed`+`/events`+`/close` —— ⛔ 不经过大脑 · ⭐ **边灌边收、插话能打断** |
 ///
-/// ⚠️ 前两个按钮上那两个 `data-` 是给下面那段 JS 读的：
-///    `data-route` = 往哪儿发 · `data-rest` = 录完把标签还原成什么。
+/// ⚠️ **原来中间还有一个**「`🎤 说一句（realtime）`」（走 `/talk` · 一次一轮）—— 🧪 2026-12-08 用户点头**删了**：
+///    它和下面那个 `🔴` 走的是**同一条路**，而 `🔴` 是它的**超集**（会话不关、能连着聊）⇒
+///    ⭐ 留两个"看起来差不多"的按钮只会让人挑错。⚠️ 接口 `/talk` 本身**留着**（脚本/插件壳照样能用）。
+///
+/// ⚠️ 那个 `data-rest` 是给下面那段 JS 读的：录完把标签还原成什么。
 fn mic_html(ear: bool, realtime: bool) -> String {
     let mut b = String::new();
     if ear {
-        b.push_str(
-            "<button type=\"button\" class=\"mic\" data-route=\"listen\" data-rest=\"🎤 说一句\">🎤 说一句</button>\n",
-        );
-    }
-    if realtime {
-        b.push_str(
-            "<button type=\"button\" class=\"mic\" data-route=\"talk\" data-rest=\"🎤 说一句（realtime）\">🎤 说一句（realtime）</button>\n",
-        );
+        b.push_str("<button type=\"button\" id=\"mic\" class=\"mic\" data-rest=\"🎤 说一句\">🎤 说一句</button>\n");
     }
     // ⚠️ 一个按钮都没配就**连那块壳子也别给**（⛔ 别在页面上留个空 div，看着像坏了）
     let one_shot = if b.is_empty() {
@@ -380,7 +375,9 @@ const MIC_JS: &str = r#"<script>
     for (const c of r.chunks) { flat.set(c, k); k += c.length; }
     const pcm = toI16(flat);
     note.textContent = '在想…';
-    if (r.btn.dataset.route === 'talk') { sendTalk(pcm, r.rate); } else { sendListen(pcm, r.rate); }
+    // ⚠️ 只剩一条路了（「🎤 说一句」= 走大脑那条）—— ⭐ 原来这儿还分叉去 `/talk`，
+    //    2026-12-08 那个按钮删了（它和下面 `🔴 连着聊` 是**同一条路**，而那个是它的超集）
+    sendListen(pcm, r.rate);
   }
   function b64(bytes) {
     let bin = '';
@@ -399,32 +396,9 @@ const MIC_JS: &str = r#"<script>
       location.href = '/';
     }).catch(e => { note.textContent = '⛔ ' + e; });
   }
-  function sendTalk(pcm, rate) {
-    // ⚠️ 那条连接只认 16 kHz ⇒ 先重采（⛔ 不是把 48 kHz 硬灌进去）
-    const p16 = rate === 16000 ? pcm : resample(pcm, rate, 16000);
-    note.textContent = '在想…（这条走 realtime 会话）';
-    fetch('/talk', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: 'rate=16000&pcm=' + b64(new Uint8Array(p16.buffer))
-    }).then(res => res.json()).then(j => {
-      if (j.error) { note.textContent = '⛔ ' + j.error; return; }
-      // ⭐ 它听到的 / 它要说的 —— 就地摆出来。
-      //    ⛔ 它**不进主页那条历史**：这条不经过大脑，也就没有工具/记忆/人格（如实的标注）
-      note.textContent = '👂 ' + j.heard + ' · 🤖 ' + j.reply +
-        '（⭐ 这条走 realtime：⛔ 不经过大脑 —— 没有工具/记忆/人格）';
-      const raw = atob(j.audio_wav_b64);
-      const u8 = new Uint8Array(raw.length);
-      for (let k = 0; k < raw.length; k++) { u8[k] = raw.charCodeAt(k); }
-      // ⚠️ 用 **blob** 而不是 data: URL —— 这段音频几百 KB，data URL 又长又容易踩长度限制
-      const url = URL.createObjectURL(new Blob([u8], {type: 'audio/wav'}));
-      const old = document.getElementById('rtplay');
-      if (old) { URL.revokeObjectURL(old.src); old.remove(); }
-      const a = document.createElement('audio');
-      a.id = 'rtplay'; a.controls = true; a.autoplay = true; a.src = url;
-      note.parentNode.appendChild(a);
-    }).catch(e => { note.textContent = '⛔ ' + e; });
-  }
+  // ⚠️ 这里原来还有一条 `sendTalk`（走 `/talk` · 一次一轮）—— 🧪 2026-12-08 那个按钮删了，
+  //    它整条路也跟着删（⭐ 走 realtime 现在只有下面 `🔴 连着聊` 那一块）。
+  //    要重采到 16 kHz 那件事**没变**（那段 JS 在下面那块里仍然用得到）。
   // ⭐ 线性重采（⚠️ 同 `device/examples/realtime.rs` 那份：线性插值，⛔ 不是丢样本 —— 那会混叠）
   function resample(pcm, from, to) {
     const ratio = from / to, n = Math.floor(pcm.length / ratio), out = new Int16Array(n);
@@ -721,34 +695,31 @@ mod tests {
     // ── ⭐⭐ 8.4 的判据（网页这一半）：**🎤 那条可以切到走会话**（而且两条并存）──
 
     #[test]
-    fn 两条都配了_就给三个控件() {
+    fn 两条都配了_就给两个控件() {
         let a = app_with_session().with_ear(Arc::new(EarThatHears));
         let page = web(&a, &get("/")).body_str().to_string();
-        assert!(page.contains("data-route=\"listen\""), "⛔ 有耳朵却没给旧那条的按钮：{page}");
-        assert!(page.contains("data-route=\"talk\""), "⛔ 有会话却没给那条的按钮：{page}");
+        assert!(page.contains("id=\"mic\""), "⛔ 有耳朵却没给「🎤 说一句」：{page}");
         assert!(page.contains("id=\"rtbtn\""), "⛔ 有会话却没给「连着聊」那一块（⭐ 那才是持续双向）");
         // ⭐ **如实标注**：那条**不经过大脑**（这是它和旧那条最大的差别，⛔ 别让人以为它俩一样）
         assert!(page.contains("不经过大脑"), "⛔ 页面上没说清那条不走大脑");
         // ⚠️ **如实标注**：连着聊点开之后**麦克风是常开的**
         assert!(page.contains("一直开着麦克风"), "⛔ 页面上没说清麦克风会一直开着");
+        // ⚠️⚠️ **中间那个按钮该没了**（"一次一轮"那个）—— 它和 `🔴` 是同一条路，而 `🔴` 是它的超集
+        assert!(!page.contains("data-route=\"talk\""), "⛔ 那个「一次一轮」的按钮还在");
     }
 
     #[test]
     fn 只有会话时_不给走大脑那个按钮() {
         let page = web(&app_with_session(), &get("/")).body_str().to_string();
-        assert!(page.contains("data-route=\"talk\""), "⛔ 有会话却没给按钮");
         assert!(page.contains("id=\"rtbtn\""), "⛔ 有会话却没给「连着聊」那一块");
-        assert!(!page.contains("data-route=\"listen\""), "⛔ 没耳朵却给了旧那条的按钮");
-        // ⭐ 有按钮 ⇒ 那块提示的壳子（`micnote`）也得在（⭐ 那些按钮的提示都往它里面写）
-        assert!(page.contains("id=\"micnote\""), "⛔ 有按钮却没有写提示的地方");
-        // ⚠️ 反过来：**一个按钮都没有**的时候，连那块壳子都不该给（那个测在下面那条里）
+        assert!(!page.contains("id=\"mic\""), "⛔ 没耳朵却给了「🎤 说一句」");
     }
 
     #[test]
     fn 两条都没配_一个控件都不给() {
         // ⛔ 别给一个点了报错的按钮（同播放器那条）
         let page = web(&app(), &get("/")).body_str().to_string();
-        assert!(!page.contains("data-route="), "⛔ 两条都没配却给了 🎤：{page}");
+        assert!(!page.contains("id=\"mic\""), "⛔ 两条都没配却给了 🎤：{page}");
         assert!(!page.contains("id=\"rtbtn\""), "⛔ 没配会话却给了「连着聊」：{page}");
         assert!(!page.contains("<script>"), "⛔ 一个控件都没有，那段 JS 也不该在：{page}");
     }
