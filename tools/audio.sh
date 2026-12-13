@@ -89,6 +89,16 @@ PY
 
 say() {
     t="$1"
+    # ⚠️⚠️ **别悄悄兜底** —— 🧪 2026-12-13 用户：两次 `make say T=…` 听到的是同一段、字节数也一模一样。
+    #    病根：原来写的是 `say "${1:-你好呀}"` ⇒ **T 没传进来时它默默念了「你好呀」**，
+    #    而屏幕上一点异样都没有（⭐ 于是"明明换了文本却还是那段"）。⇒ 现在**明确报错**，
+    #    并把**它到底收到什么**打出来（长度 + 头几个字 —— ⭐ 这样一眼就能看出 T 有没有传到）。
+    if [ -z "$t" ]; then
+        echo "⛔ 没给要说的话 —— 用法：make say T=\"一句话\""
+        echo "   ⚠️ 对着查：① 等号两边⛔ 不能有空格（要写 T=\"…\"）② 在 make 那条命令里给，⛔ 不是先 export"
+        return 2
+    fi
+    echo "（要念的是 ${#t} 个字：$(printf '%s' "$t" | cut -c1-12)…）"
     enc=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$t")
     code=$(curl -s --max-time 60 -o "$WAV" -w '%{http_code}' "http://127.0.0.1:$PORT/say?t=$enc")
     [ "$code" = "200" ] || { echo "⛔ /say 回了 $code（大脑起着吗？有嗓子吗？）"; return 2; }
