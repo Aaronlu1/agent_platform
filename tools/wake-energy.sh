@@ -42,6 +42,9 @@ WIN="${WIN:-0.25}"
 GAIN="${GAIN:-3.0}"
 FLOOR_WIN="${FLOOR_WIN:-8}"
 RAW="${RAW:-/tmp/agp-wake-win.raw}"
+# ⭐ **输入这一格也能换**：`mic`（默认，真录一窗）· `file:<路径>`（读一个 wav/raw，**判据靠它离线跑**）
+#    ⚠️ 有它才能把"放音乐该不该醒"这种事做成**离线、可重复**的判据（⛔ 不用真放音乐、不用麦克风）
+SRC="${SRC:-mic}"
 
 # ⚠️ 噪声底那一摞（用"最近几窗的最小值"估 —— 简单、够用，⛔ 不做花活）
 FLOOR_FILE="${FLOOR_FILE:-/tmp/agp-wake-floor.txt}"
@@ -49,15 +52,28 @@ FLOOR_FILE="${FLOOR_FILE:-/tmp/agp-wake-floor.txt}"
 n=0
 
 while :; do
-    # ── 录一小窗（⭐ 阻塞地等它录满；⛔ 不是"轮询一次问一下"）──
-    if ! timeout "$WIN" parecord --format=s16le --rate=16000 --channels=1 "$RAW" 2>/dev/null; then
-        echo "⛔ 麦克风起不来（WSLg 的 RDPSource 那条通吗？先 make rec S=1 试一下）" >&2
-        exit 2
+    one_shot=0
+    if [ "${SRC#file:}" != "$SRC" ]; then
+        # ⭐ 判据喂进来的（可能是 wav —— 下面的 RMS 会自己剥头）⇒ **只看这一份，看完就出结论**
+        cp "${SRC#file:}" "$RAW" 2>/dev/null || : >"$RAW"
+        one_shot=1
+    else
+        # ── 录一小窗（⭐ 阻塞地等它录满；⛔ 不是"轮询一次问一下"）──
+        if ! timeout "$WIN" parecord --format=s16le --rate=16000 --channels=1 "$RAW" 2>/dev/null; then
+            echo "⛔ 麦克风起不来（WSLg 的 RDPSource 那条通吗？先 make rec S=1 试一下）" >&2
+            exit 2
+        fi
     fi
 
-    # ── 这一窗的响度（RMS）──
+    # ── 这一窗的响度（RMS；⚠️ 是 wav 就剥掉 RIFF 头）──
     rms=$(python3 -I -c 'import math,struct,sys
 b=open(sys.argv[1],"rb").read()
+if b[:4]==b"RIFF":
+    i=12
+    while i+8<=len(b):
+        cid=b[i:i+4]; sz=struct.unpack("<I",b[i+4:i+8])[0]
+        if cid==b"data": b=b[i+8:i+8+sz]; break
+        i+=8+sz
 n=len(b)//2
 if n==0:
     print(0); raise SystemExit
@@ -72,13 +88,21 @@ print(int(math.sqrt(sum(x*x for x in s)/n)))' "$RAW" 2>/dev/null || echo 0)
     fi
     floor=$(sort -n "$FLOOR_FILE" | head -1)
 
-    hit=$(python3 -I -c 'import sys
+    if [ "$one_shot" = "1" ]; then
+        # ⚠️⚠️ 一次性输入（喂文件）**没有历史** ⇒ 噪声底就等于它自己 ⇒ 自适应永远不越界（假死）。
+        #    ⭐ 所以这种模式用**绝对门槛** `ABS`（默认 1000 —— 静音 0、正常说话几千 ⇒ 分得开）。
+        hit=$(python3 -I -c 'import sys; print(1 if float(sys.argv[1]) > float(sys.argv[2]) else 0)' "$rms" "${ABS:-1000}")
+    else
+        hit=$(python3 -I -c 'import sys
 r,f,g=float(sys.argv[1]),float(sys.argv[2]),float(sys.argv[3])
 print(1 if r > max(f*g, 200) else 0)' "$rms" "$floor" "$GAIN")
+    fi
 
     if [ "$hit" = "1" ]; then
         echo "🔔 听到动静了（这一窗 rms=$rms · 噪声底=$floor · 门槛 $GAIN 倍）"
         exit 0
     fi
     echo "…（静：rms=$rms · 噪声底=$floor）"
+    # ⚠️ 喂文件的那些（判据）**只看一份** ⇒ 没命中就是"没醒"（退出码 1，⛔ 不是错）
+    [ "$one_shot" = "1" ] && exit 1
 done
