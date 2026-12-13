@@ -91,9 +91,16 @@ talk() {
     [ "$n" -gt 0 ] || { echo "⛔ 没录到东西"; return 2; }
 
     # ⭐ 服务端要的是**裸 PCM 的 base64 + 采样率** —— 和网页上那个 🎤 一模一样
+    # ⚠️⚠️ **别把 PCM 塞进命令行参数** —— 🧪 2026-12-13 真踩过（用户一按就复现）：
+    #    Linux **单个参数**的顶是 `MAX_ARG_STRLEN` = 131072 字节 ⇒ 🧪 算一下就知道为什么以前没露：
+    #      **3 秒**：96000 字节 PCM ⇒ base64 **128000 字符** —— **刚好没超**（所以 `S=3` 一直好用）
+    #      **5 秒**：160000 字节 ⇒ base64 **213336 字符** ⇒ `curl: Argument list too long`
+    #    ⚠️ 而且那个错是 **curl 还没发出去**时就报的（看着像"网络坏了"，其实是参数太长）。
+    #    ⭐ 修法：base64 **先落盘**，让 curl **自己读文件**（⛔ 不进 argv）。
     pcm_b64=$(python3 -c 'import sys,base64;print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' /tmp/agp-rec.raw)
+    printf '%s' "$pcm_b64" > /tmp/agp-pcm.b64
     resp=$(curl -s --max-time 90 -X POST "http://127.0.0.1:$PORT/listen" \
-        --data-urlencode "rate=16000" --data-urlencode "pcm=$pcm_b64")
+        --data-urlencode "rate=16000" --data-urlencode "pcm@/tmp/agp-pcm.b64")
     heard=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("heard",{}).get("text","") if isinstance(d.get("heard"),dict) else d.get("heard",""))' 2>/dev/null)
     reply=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("reply",""))' 2>/dev/null)
     err=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("error",""))' 2>/dev/null)
@@ -122,10 +129,21 @@ rtalk() {
     turns="${2:-2}"
 
     # ① 开一条会话，拿一个号 —— 后面每一轮都用**同一个号**
-    id=$(curl -s --max-time 30 -X POST "http://127.0.0.1:$PORT/talk/open" 2>/dev/null | \
-         python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("id",""))' 2>/dev/null)
+    # ⚠️ 出错要**说清是哪种病**（🧪 2026-12-13：原来那句话把"服务端没起"和"没配那条会话"
+    #    说成了一样 —— 用户按着它查了半天。⭐ 同 `cmemory/02` 那条：`401` 和 `403` 形状不一样）
+    open=$(curl -s --max-time 30 -w '\n%{http_code}' -X POST "http://127.0.0.1:$PORT/talk/open" 2>/dev/null)
+    code=$(printf '%s' "$open" | tail -n1)
+    body=$(printf '%s' "$open" | sed '$d')
+    id=$(printf '%s' "$body" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
     case "$id" in
-        ""|*[!0-9]*) echo "⛔ 开不了那条会话（服务端配了吗？密钥在环境里吗？）"; return 2 ;;
+        ""|*[!0-9]*)
+            why=$(printf '%s' "$body" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("error",""))' 2>/dev/null)
+            echo "⛔ 开不了那条会话（HTTP $code）"
+            [ -n "$why" ] && echo "   ⭐ 服务端原话：$why"
+            echo "   ⚠️ 对着查：000/couldn't connect = **服务端没起**（另开窗口 make serve LIVE=1）"
+            echo "              503 = 起了但**没配那条会话**（那个窗口有密钥吗？）"
+            return 2
+            ;;
     esac
     echo "⭐ 会话开着（号 $id）—— 连着说 $turns 轮，⛔ 中途不换会话"
 

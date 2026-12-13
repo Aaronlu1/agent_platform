@@ -1,11 +1,10 @@
-"""⭐⭐ **那道"门"的判据** —— 待机时**三层都不许开**（危害最大的是"偷偷发请求"）。
+"""⭐⭐ **"门 + 宿主胶水"的判据**（⭐ 全程离线：⛔ 不打模型、⛔ 不花钱、⛔ 不用麦克风）。
 
-## ⚠️ 为什么用**桩服务器**（⛔ 不用真服务端）
-判据要由**别人**来量 —— ⛔ 不能拿"门自己的账本"证明门没干活（那等于自己给自己打分）。
-⇒ 起一个**桩**（本地一个只会数请求的 HTTP 服务），⭐ **请求计数它说了算**。
-⚠️ 全程**离线**：⛔ 不打模型、⛔ 不花钱、⛔ **不用麦克风**（`OPEN_CMD` 那条整条被换成打桩）。
+## 第一件：**门在待机时三层都不许开**（危害最大的是"偷偷发请求"）
 
-## 四条判据（⭐ ①②③ 是"待机时"，④ 是"别让判据是死的"）
+⚠️ 为什么用**桩服务器**（⛔ 不用真服务端）：判据要由**别人**来量 ——
+⛔ 不能拿"门自己的账本"证明门没干活（那等于自己给自己打分）⇒ 起一个**桩**，**请求计数它说了算**。
+
 | # | 判什么 | 怎么量 |
 |---|---|---|
 | ① | ⛔ 待机时**不开麦克风** | `pgrep -x parecord` 该是空的 |
@@ -15,8 +14,21 @@
 
 ⚠️ ④ 是**负向→正向**那条纪律：⛔ 没有它，①②③ 可能只是"这门压根不会动"（假绿）。
 
+## 第二件：**别把大块数据塞进命令行参数**（🧪 2026-12-13 真踩过）
+
+用户一按（`S=5`）就复现：`curl: Argument list too long`。⭐ 根因是 Linux **单个参数**的顶
+（`MAX_ARG_STRLEN` = **131072 字节**），而算一下就知道为什么以前没露：
+**3 秒**音频 base64 = **128000 字符**（刚好没超）· **5 秒** = **213336**（超了）。
+
+| # | 判什么 | 怎么量 |
+|---|---|---|
+| ⑤ | ⭐ **命令行形式确实会炸** | 拿一份 213336 字符的负载当**参数**发 ⇒ 该报 `Argument list too long` |
+| ⑥ | ⭐ **落盘形式能过**（就是修法） | 同一份负载 `--data-urlencode "pcm@文件"` ⇒ 桩该收到**整份** |
+| ⑦ | ⚠️ **别再犯**（文字守卫） | `tools/audio.sh` 里**不许**再有 `--data-urlencode "pcm=$…"` 这种形式 |
+
 用法：`make wake-idle`（⭐ 离线，进 `make check` 也行 —— 只是先不塞，见 README）
 """
+
 
 import http.server
 import json
@@ -38,8 +50,9 @@ WAKE_WAIT = 15.0  # 等它醒过来最多多久
 class Stub:
     """⭐ 一个只会**数请求**的桩 —— ⛔ 不打模型、⛔ 不碰麦克风。"""
 
-    def __init__(self, cnt_path):
+    def __init__(self, cnt_path, len_path=None):
         self.cnt_path = cnt_path
+        self.len_path = len_path or (cnt_path + ".len")
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -58,6 +71,9 @@ class Stub:
                 self._bump()
                 n = int(self.headers.get("Content-Length") or 0)
                 self.rfile.read(n)
+                # ⭐ 记下这份来料**多大** —— ⑤⑥ 两条判据靠它（"整份到了没有"）
+                with open(outer.len_path, "w") as f:
+                    f.write(str(n))
                 body = json.dumps({"heard": {"text": "（桩）"}, "reply": "（桩）我听见了"}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -116,6 +132,76 @@ def state_get(path, key):
 
 def has_parecord():
     return subprocess.run(["pgrep", "-x", "parecord"], capture_output=True).returncode == 0
+
+
+def check_argv(tools_dir, stub, tmp):
+    """⭐ 第二件：**别把大块数据塞进命令行参数**（见文件头）。返回挂掉的判据。"""
+    bad = []
+    n_chars = 213336  # ⚠️ 和"5 秒音频的 base64"同量级 —— 🧪 就是这个数炸的
+    pf = os.path.join(tmp, "pcm.b64")
+    with open(pf, "w") as f:
+        f.write("A" * n_chars)
+
+    # ⑤ 命令行形式（⭐ 该炸）
+    blew = False
+    try:
+        subprocess.run(
+            [
+                "curl",
+                "-s",
+                "-o",
+                "/dev/null",
+                "-X",
+                "POST",
+                "http://127.0.0.1:%d/listen" % stub.port,
+                "--data-urlencode",
+                "pcm=" + "A" * n_chars,
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        blew = True
+    print(
+        "   ⑤ 命令行形式（把 %d 字符当参数发）：%s"
+        % (n_chars, "✅ 真的炸了（Argument list too long）" if blew else "⚠️ 这台机器上竟然过了")
+    )
+    if not blew:
+        bad.append("命令行形式居然没炸 —— ⚠️ 换个更大的负载把这条判据做实")
+
+    # ⑥ 落盘形式（⭐ 该过，而且桩要收到整份）
+    subprocess.run(
+        ["curl", "-s", "-o", "/dev/null", "-X", "POST", "http://127.0.0.1:%d/listen" % stub.port, "--data-urlencode", "pcm@" + pf],
+        check=True,
+        capture_output=True,
+    )
+    got = 0
+    try:
+        got = int(open(stub.len_path).read() or 0)
+    except (OSError, ValueError):
+        got = 0
+    ok = got >= n_chars
+    print("   ⑥ 落盘形式（pcm@文件）：%s（桩收到 %d 字节 / 负载 %d）" % ("✅ 整份到了" if ok else "⛔ 没到齐", got, n_chars))
+    if not ok:
+        bad.append("落盘形式没把整份送到（桩只收到 %d / %d）" % (got, n_chars))
+
+    # ⑦ 文字守卫：audio.sh 里⛔ 不许再有 argv 那种形式（⚠️ 只看**代码**行，注释里那句举例不算）
+    src = open(os.path.join(tools_dir, "audio.sh"), encoding="utf-8").read()
+    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+    bad_form = '--data-urlencode "pcm=$' in code
+    good_form = '--data-urlencode "pcm@' in code
+    ok = good_form and not bad_form
+    print(
+        "   ⑦ audio.sh 的上传形式：%s（%s%s）"
+        % (
+            "✅ 落盘（pcm@文件）" if ok else "⛔ 又回到 argv 了",
+            "有 pcm=$" if bad_form else "没有 pcm=$",
+            " · 有 pcm@" if good_form else " · ⛔ 连 pcm@ 都没有",
+        )
+    )
+    if not ok:
+        bad.append("audio.sh 的上传又回到 argv 形式了")
+    return bad
 
 
 def main():
@@ -194,6 +280,11 @@ def main():
             gate.wait(timeout=5)
         except subprocess.TimeoutExpired:
             gate.kill()
+
+        # ── 第二件：大块数据不许走命令行（⭐ 2026-12-13 用户 S=5 时踩的）──
+        print("\n═══ 宿主胶水：大块数据不许塞进命令行 ═══")
+        fails += check_argv(os.path.join(ROOT, "tools"), stub, tmp)
+
         stub.stop()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -204,7 +295,7 @@ def main():
         for f in fails:
             print("   · " + f)
         return 2
-    print("✅ 门的四条判据全过（待机时**三层都没开**，而且敲一下真的会开）")
+    print("✅ 七条判据全过（门：待机时**三层都没开**、敲一下真的会开 · 胶水：大块数据**走落盘不走 argv**）")
     return 0
 
 
