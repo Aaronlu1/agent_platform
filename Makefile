@@ -35,6 +35,8 @@ help:
 	@echo "  make talk S=3   ⭐ 说一句 → 听到它的回答（整条回路）"
 	@echo "  make rtalk S=3 N=2 ⭐⭐ 同上，但走那条 realtime 会话（⛔ 不过大脑）· 一条会话连着聊 N 轮"
 	@echo "  make e2e [WHAT=talk|rtalk|stream] ⭐⭐ 真机 e2e（⚠️ 要密钥 + 大脑起着 · 联网花钱）"
+	@echo "  make wake        ⭐ 按需唤醒那道「门」（待机 → 敲回车 → 说一句 → 听到回答）"
+	@echo "  make wake-idle   ⭐ 门的判据（离线：桩服务器量「待机时一条请求都没发」）"
 	@echo "  make rec  S=3   录几秒再放回来（验麦克风）"
 	@echo "  make layers    只跑分层体检"
 	@echo "  make fmt       格式化"
@@ -139,7 +141,18 @@ WHAT ?=
 e2e:
 	@sh tools/e2e.sh $(or $(WHAT),all)
 
-.PHONY: say rec talk rtalk e2e
+# ⭐⭐ **按需唤醒那道「门」**（宿主侧胶水 —— ⛔ 不是平台的一部分）
+#    ⚠️ 要：大脑起着（另开窗口 `make serve LIVE=1`）+ 密钥在环境里 —— **开门之后**那条回路要用它们
+#    ⭐ 待机时它**三层都不开**：⛔ 不开麦克风 · ⛔ 不发请求 · ⛔ 不空转（判据见下一条目标）
+wake:
+	@sh tools/wake.sh
+
+# ⭐ **门的判据**（⭐ **离线**：拿一个**桩服务器**量请求数 —— ⛔ 不用麦克风、⛔ 不打模型、⛔ 不花钱）
+#    ⚠️ 这一条随时能并进 `make check`（它是离线的）—— 现在先单独放着
+wake-idle:
+	@python3 -I tools/check-wake-idle.py
+
+.PHONY: say rec talk rtalk e2e wake wake-idle
 
 fmt:
 	@cargo fmt --all

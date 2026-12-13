@@ -300,6 +300,8 @@ make measure                       # ⭐ 量三个数：图片输入 / TTS 端�
 make measure WHAT=tts              # 只量某一个（image / tts / latency / all）
 make e2e                           # ⭐⭐ **真机 e2e**：三条判据 —— 一次一轮 · 持续那一组 · 流式+打断
 make e2e WHAT=stream               # 只跑一条（talk / rtalk / stream）· ⚠️ 要先起着 `make serve LIVE=1`
+make wake                          # ⭐ 按需唤醒那道「门」：待机 → 敲回车 → 说一句 → 听到回答
+make wake-idle                     # ⭐ 门的判据（**离线**：桩服务器量「待机时一条请求都没发」）
 ```
 
 ⭐ **`make measure` 的一个设计**：它**分得清失败的方式** ——
@@ -307,6 +309,8 @@ make e2e WHAT=stream               # 只跑一条（talk / rtalk / stream）· �
 ⚠️ 所以**没额度的时候它也能出结论**，而且会**明说"这次没量到"**，⛔ 不甩一屏红让人以为处处都坏。
 
 端点、模型清单、还差哪几个数 → [cmemory/03-模型与端点](cmemory/03-模型与端点.md)。
+
+⭐ **语音什么时候醒**（按需唤醒：三层"不开" + 那道"门"）→ [docs/按需唤醒-方案.md](docs/按需唤醒-方案.md)。
 
 ⚠️ 两种错**形状不一样**：`401` = **key 不对** · `403 AccessDenied.Unpurchased` = **key 对但没额度**
 （没充值 / 没领免费额度 / 没实名认证 —— 见 [cmemory/02](cmemory/02-密钥与安全.md)）。
