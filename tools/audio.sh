@@ -100,6 +100,10 @@ say() {
     fi
     echo "（要念的是 ${#t} 个字：$(printf '%s' "$t" | cut -c1-12)…）"
     enc=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$t")
+    # ⚠️⚠️ **落盘用独一无二的路径** —— 🧪 2026-12-13 用户实测：CLI 的 URL 明明是对的
+    #    （`…%94%B2%E7%94%B2%E7%94%B2` = 甲甲甲）、HTTP 也是 **200**，可拿到的**一直是同一份旧文件**
+    #    （130604 字节、两次指纹一模一样）⇒ ⭐ 先把这个共享路径（`agp-audio.wav`）整类原因排除掉。
+    WAV="$WIN_TMP/agp-say-$$-$(date +%s%N).wav"
     code=$(curl -s --max-time 60 -o "$WAV" -w '%{http_code}' "http://127.0.0.1:$PORT/say?t=$enc")
     # ⭐ 把"我到底请求了什么、拿回了什么"打出来 —— 🧪 2026-12-13：文本明明传进来了，
     #    两次拿回的东西却一样（130604 字节 = 「你好呀」那段）⇒ ⭐ 不打印这个根本看不出是哪一环错。
