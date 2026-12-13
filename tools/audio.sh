@@ -101,6 +101,9 @@ say() {
     echo "（要念的是 ${#t} 个字：$(printf '%s' "$t" | cut -c1-12)…）"
     enc=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$t")
     code=$(curl -s --max-time 60 -o "$WAV" -w '%{http_code}' "http://127.0.0.1:$PORT/say?t=$enc")
+    # ⭐ 把"我到底请求了什么、拿回了什么"打出来 —— 🧪 2026-12-13：文本明明传进来了，
+    #    两次拿回的东西却一样（130604 字节 = 「你好呀」那段）⇒ ⭐ 不打印这个根本看不出是哪一环错。
+    echo "   （URL 末尾 …$(printf '%s' "$enc" | tail -c 24) · HTTP $code · 拿到 $(wc -c < "$WAV" 2>/dev/null || echo 0) 字节 · 指纹 $(md5sum < "$WAV" 2>/dev/null | cut -c1-8)）"
     [ "$code" = "200" ] || { echo "⛔ /say 回了 $code（大脑起着吗？有嗓子吗？）"; return 2; }
     play
 }
