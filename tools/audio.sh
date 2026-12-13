@@ -45,8 +45,18 @@ play() {
     #    （PowerShell 输出被 `>/dev/null 2>&1` 全丢了、退出码也没看）⇒ ⭐ 那正是本仓库最忌讳的
     #    "**判据自己会说谎**"：屏幕上写着"放完了"，耳朵里是静音，**两头对不上**。
     #    ⭐ 现在把**退出码**和**它说的话**都摆出来（同 `cmemory/02` 那条"出错要把原话带上"）。
+    # ⭐⭐ 用 **WPF MediaPlayer**（Media Foundation）—— 🧪 2026-12-13 用户实测：
+    #    老那条 `Media.SoundPlayer`（WinMM）在他这台机器上**静悄悄什么都不放**，
+    #    ⚠️ 而退出码还是 **0**（"假装成功"就是这么来的）；换成这条 ⇒ **听见了** ✓
+    #    ⭐ 而它和**浏览器**是同一族 API —— 这就解释了"网页放得出声、命令行放不出"。
+    # ⚠️ 它是**异步**的（Play 立刻返回）⇒ ⛔ 不能"放完就返回"，得按 wav 头算时长**等它放完**
+    #    （不然脚本一退出，声音就断在半路）。
+    ms=$(python3 -I -c 'import struct,sys
+b=open(sys.argv[1],"rb").read()
+r=struct.unpack("<I",b[24:28])[0]; c=struct.unpack("<H",b[22:24])[0]; w=struct.unpack("<H",b[34:36])[0]
+print(int((len(b)-44)/(r*c*w/8)*1000))' "$WAV" 2>/dev/null || echo 3000)
     err=$("$PS" -NoProfile -Command \
-        "\$ErrorActionPreference='Stop'; \$p = New-Object Media.SoundPlayer '$(win_path "$WAV")'; \$p.Load(); \$p.PlaySync()" 2>&1)
+        "Add-Type -AssemblyName PresentationCore; \$ErrorActionPreference='Stop'; \$m = New-Object System.Windows.Media.MediaPlayer; \$m.Open([uri]'$(win_path "$WAV")'); \$m.Play(); Start-Sleep -Milliseconds $((ms + 600)); \$m.Close()" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "⛔ 放不出来（PowerShell 退出码 $rc）：$(printf '%s' "$err" | head -3 | tr '\n' ' ')"
