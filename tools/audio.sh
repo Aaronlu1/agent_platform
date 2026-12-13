@@ -41,8 +41,18 @@ win_path() {
 
 play() {
     [ -s "$WAV" ] || { echo "⛔ 没有音频可放（$WAV 是空的）"; return 2; }
-    "$PS" -NoProfile -Command \
-        "\$p = New-Object Media.SoundPlayer '$(win_path "$WAV")'; \$p.Load(); \$p.PlaySync()" >/dev/null 2>&1
+    # ⚠️⚠️ **"放完了"必须是真放完了** —— 🧪 2026-12-13 用户抓到的：原来这句**不管成没成都会打印**
+    #    （PowerShell 输出被 `>/dev/null 2>&1` 全丢了、退出码也没看）⇒ ⭐ 那正是本仓库最忌讳的
+    #    "**判据自己会说谎**"：屏幕上写着"放完了"，耳朵里是静音，**两头对不上**。
+    #    ⭐ 现在把**退出码**和**它说的话**都摆出来（同 `cmemory/02` 那条"出错要把原话带上"）。
+    err=$("$PS" -NoProfile -Command \
+        "\$ErrorActionPreference='Stop'; \$p = New-Object Media.SoundPlayer '$(win_path "$WAV")'; \$p.Load(); \$p.PlaySync()" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "⛔ 放不出来（PowerShell 退出码 $rc）：$(printf '%s' "$err" | head -3 | tr '\n' ' ')"
+        echo "   ⚠️ 对着查（都是 **Windows 那侧**的事）：静音/音量？默认输出设备对吗（声卡/HDMI）？"
+        return 2
+    fi
     echo "🔊 放完了（$(wc -c < "$WAV") 字节）"
 }
 
