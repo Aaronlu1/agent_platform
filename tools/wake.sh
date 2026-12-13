@@ -103,6 +103,17 @@ while :; do
     now=$(date "+%H:%M:%S")
     write_state awake "$now"
     echo "🔔 醒了（第 $wakes 次 · $now）—— 开那条回路"
+
+    # ⭐⭐ **敲门之后、录音之前，先探一下服务端活着吗** —— 🧪 2026-12-13 用户的教训：
+    #    服务端没起时，他**把话说完**才等到一句 ⛔（5 秒白说）。⭐ 那样很讨厌。
+    # ⚠️ 这一步**不破**"待机时一条请求都不发"那条判据 —— 它是**醒了之后**才发的（判据②说的是待机）。
+    if ! curl -sf --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+        echo "   ⛔ 服务端（$PORT）**没起** —— 另开一个窗口：make serve LIVE=1"
+        echo "      ⚠️ 这一轮**不录了**（你说了它也没处送）—— 回待机"
+        write_state waiting "-"
+        echo
+        continue
+    fi
     PORT="$PORT" sh -c "$OPEN_CMD"
     echo "   ⭐ 这一轮完了 —— 回待机（⛔ 什么都没留着）"
     echo

@@ -275,6 +275,38 @@ def main():
         if not ok4:
             fails.append("敲了一下却没开门（桩计数 %d）" % got)
 
+        # ⑧ ⭐ 服务端**没起**时：⛔ 不许录、直接回待机（🧪 2026-12-13 用户的教训 —— 别对着空气说话）
+        dead_state = os.path.join(tmp, "dead-state.txt")
+        env2 = dict(env)
+        env2.update({"STATE": dead_state, "PORT": "9", "OPEN_CMD": "true"})  # 9 号端口没人听
+        g2 = subprocess.Popen(
+            ["sh", GATE], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, env=env2, text=True
+        )
+        t0 = time.time()
+        while time.time() - t0 < 5 and state_get(dead_state, "state") != "waiting":
+            time.sleep(0.1)
+        g2.stdin.write("\n")
+        g2.stdin.flush()
+        rec_seen = False
+        t0 = time.time()
+        while time.time() - t0 < 2.5:
+            if has_parecord():
+                rec_seen = True
+            time.sleep(0.2)
+        back = state_get(dead_state, "state") == "waiting" and state_get(dead_state, "wakes") == "1"
+        ok8 = (not rec_seen) and back
+        print(
+            "   ⑧ 服务端没起时**不录**、直接回待机：%s（录音进程 %s · 状态回到 %s）"
+            % ("✅" if ok8 else "⛔", "有" if rec_seen else "没有", state_get(dead_state, "state"))
+        )
+        if not ok8:
+            fails.append("服务端没起时它还是录了/没回待机")
+        g2.terminate()
+        try:
+            g2.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            g2.kill()
+
         gate.terminate()
         try:
             gate.wait(timeout=5)
