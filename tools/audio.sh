@@ -55,9 +55,15 @@ play() {
 b=open(sys.argv[1],"rb").read()
 r=struct.unpack("<I",b[24:28])[0]; c=struct.unpack("<H",b[22:24])[0]; w=struct.unpack("<H",b[34:36])[0]
 print(int((len(b)-44)/(r*c*w/8)*1000))' "$WAV" 2>/dev/null || echo 3000)
+    # ⚠️⚠️ **每次换一个独一无二的文件名再放** —— 🧪 2026-12-13 用户：`make say` / `make wake`
+    #    听着"**一直是同一段**"。病根候选：Windows 的媒体栈**按路径缓存**（我们一直重用
+    #    `agp-audio.wav`）⇒ ⭐ 换个新路径最省事，也从根上避开缓存（代价：拷一份，几百 KB）。
+    F="$WAV.$$.$(date +%s%N).wav"
+    cp "$WAV" "$F" 2>/dev/null || F="$WAV"
     err=$("$PS" -NoProfile -Command \
-        "Add-Type -AssemblyName PresentationCore; \$ErrorActionPreference='Stop'; \$m = New-Object System.Windows.Media.MediaPlayer; \$m.Open([uri]'$(win_path "$WAV")'); \$m.Play(); Start-Sleep -Milliseconds $((ms + 600)); \$m.Close()" 2>&1)
+        "Add-Type -AssemblyName PresentationCore; \$ErrorActionPreference='Stop'; \$m = New-Object System.Windows.Media.MediaPlayer; \$m.Open([uri]'$(win_path "$F")'); \$m.Play(); Start-Sleep -Milliseconds $((ms + 600)); \$m.Close()" 2>&1)
     rc=$?
+    [ "$F" = "$WAV" ] || rm -f "$F"
     if [ "$rc" -ne 0 ]; then
         echo "⛔ 放不出来（PowerShell 退出码 $rc）：$(printf '%s' "$err" | head -3 | tr '\n' ' ')"
         echo "   ⚠️ 对着查（都是 **Windows 那侧**的事）：静音/音量？默认输出设备对吗（声卡/HDMI）？"
